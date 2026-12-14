@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=pixelglow
+GenericName=Synced Lyrics
+Comment=Synced lyrics in pixel letters for whatever is playing
+Exec=gnome-terminal --title=pixelglow --maximize -- python3 @SCRIPT@ --follow
+Icon=pixelglow
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=lyrics;karaoke;music;spotify;youtube;apple music;pixel;
+StartupNotify=true

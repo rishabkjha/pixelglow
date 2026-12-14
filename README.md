@@ -44,6 +44,17 @@ brew install media-control
 
 Use iTerm2, WezTerm, kitty or Ghostty for full colour; Terminal.app works with 256 colours.
 
+### Find it in your app search
+
+Each installer adds pixelglow to the system's app search with its icon, plus a
+`pixelglow` command:
+
+| System | Run from this folder | Where it shows up |
+| --- | --- | --- |
+| Linux | `./install-linux.sh` | Activities / app search, `pixelglow --follow` |
+| Windows 11 (untested) | `powershell -ExecutionPolicy Bypass -File install-windows.ps1` | Start menu search; asks before installing the Python packages |
+| macOS (untested) | `sh install-macos.sh` | Spotlight and Launchpad (`~/Applications/pixelglow.app`) |
+
 ### The big lyric font
 
 The current line is drawn with a real bold font (Noto Sans Bold via `fc-match` on Linux; Segoe UI or Arial Bold on Windows and macOS),

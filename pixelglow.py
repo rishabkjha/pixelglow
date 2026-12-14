@@ -24,7 +24,7 @@ Lyrics found online come from LRCLIB (lrclib.net) and are cached in
 playerctl (sudo apt install mpv playerctl). Needs only the Python standard
 library. Looks best in a truecolor terminal such as Ubuntu's own Terminal.
 """
-import argparse, json, math, os, random, re, threading, urllib.error, urllib.parse, urllib.request, select, shutil, signal, subprocess, sys, termios, time, tty, unicodedata
+import argparse, base64, datetime, json, math, os, queue, random, re, select, shutil, signal, subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 DEMO = """[ti:Paper Lanterns]
 [ar:Demo track]
@@ -157,7 +157,8 @@ THEMES = [  # name, base colour, four drifting colour blobs
     ('orchid', (36, 14, 44), [(240, 80, 200), (120, 80, 255), (255, 150, 200), (80, 40, 170)]),
     ('night', (16, 16, 24), [(96, 96, 130), (60, 60, 90), (150, 150, 180), (40, 40, 64)]),
 ]
-TRUECOLOR = os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit') or 'direct' in os.environ.get('TERM', '')
+TRUECOLOR = (os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit') or 'direct' in os.environ.get('TERM', '')
+             or 'WT_SESSION' in os.environ)  # Windows Terminal
 AUDIO_EXT = ('.mp3', '.flac', '.ogg', '.opus', '.wav', '.m4a', '.aac', '.wma', '.webm')
 
 
@@ -211,7 +212,8 @@ def to_lrc(meta, lines):
 
 # ---------- finding lyrics ----------
 LRCLIB = os.environ.get('PIXELGLOW_API', 'https://lrclib.net/api')
-CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'pixelglow')
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or (os.environ.get('LOCALAPPDATA') if os.name == 'nt' else None)
+                     or os.path.expanduser('~/Library/Caches' if sys.platform == 'darwin' else '~/.cache'), 'pixelglow')
 
 
 def safe_name(s):
@@ -397,7 +399,7 @@ def art_pixels(src):
     data, path = None, src
     try:
         if src.startswith('file://'):
-            path = urllib.parse.unquote(src[7:])
+            path = urllib.parse.unquote(src[7:].split('#')[0])
         elif src.startswith(('http://', 'https://')):
             req = urllib.request.Request(src, headers={'User-Agent': 'pixelglow/1.2'})
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -535,17 +537,269 @@ class Clock:
         return self.playing and self.proc is not None and self.proc.poll() is not None
 
 
-class Follow:
-    """Follows another player (browser, Apple Music web player, Rhythmbox...) through playerctl."""
-    FMT = ('{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}\t{{xesam:artist}}\t{{xesam:album}}'
-           '\t{{playerName}}\t{{mpris:artUrl}}')
+# ---------- following other players (Linux, Windows, macOS) ----------
+def tidy_track(title, artist):
+    """Clean up what browsers report for YouTube and similar sites:
+    "Artist - Song (Official Video)" by "ArtistVEVO" -> ("Song", "Artist")."""
+    a = re.sub(r'\s*-\s*Topic$', '', artist or '').strip()
+    a = re.sub(r'(?i)\s*(vevo|official)$', '', a).strip()
+    t = re.sub(r'(?i)\s*[\(\[](official[^\)\]]*|[^\)\]]*\blyrics?\b[^\)\]]*|audio|video|visuali[sz]er|hd|hq|4k|explicit|m/?v)[\)\]]',
+               '', title or '')
+    t = re.sub(r'\s+\|\s+.*$', '', t).strip()  # "Song | Album | Label"
+    t = re.sub(r'(?i)\s+(ft|feat)\.?\s.*$', '', t).strip()  # "Song ft. Someone"
+    if ' - ' in t:
+        left, right = (x.strip() for x in t.split(' - ', 1))
+        al, ll = (re.sub(r'\W+', '', x.lower()) for x in (a, left))  # "TheNeighbourhood" ~ "The Neighbourhood"
+        if not a or (al and ll and (al in ll or ll in al)):
+            a, t = left, right
+    return t or title, a
 
-    def __init__(self, player):
-        self.base = ['playerctl'] + (['-p', player] if player else [])
+
+def _bundle_name(app_id):
+    """'Spotify.exe' / 'com.spotify.client' / 'MSEdge' / 'chromium.instance42' -> a short player name."""
+    s = (app_id or '').split('!')[0].lower()
+    for k in ('spotify', 'chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi', 'arc', 'safari',
+              'amazon', 'music', 'youtube', 'tidal', 'deezer', 'vlc'):
+        if k in s:
+            return k
+    return re.split(r'[.\s]', s.replace('com.', ''))[0] or 'player'
+
+
+class PlayerctlSource:
+    """Linux: any MPRIS player (Spotify app, browsers playing YouTube, YouTube Music, Amazon Music,
+    Apple Music web, Rhythmbox, VLC...) through playerctl."""
+    FMT = ('{{playerName}}\t{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}\t{{xesam:artist}}'
+           '\t{{xesam:album}}\t{{mpris:artUrl}}\t{{playerInstance}}')
+
+    def __init__(self):
+        if not shutil.which('playerctl'):
+            raise RuntimeError('follow mode needs playerctl. Install it: sudo apt install playerctl')
+        self.cur = None
+
+    def snapshot(self, want):
+        r = subprocess.run(['playerctl', '-a', 'metadata', '--format', self.FMT],
+                           capture_output=True, text=True, timeout=2)
+        rows = [(l.split('\t') + [''] * 9)[:9] for l in r.stdout.splitlines() if l.strip()]
+        rows = [f for f in rows if f[4] and (not want or want in f[0].lower() or want in f[8].lower())]
+        if not rows:
+            return None
+        # stay with the current player while it plays; otherwise take whichever is playing
+        rank = lambda f: 0 if 'spotify' in f[0].lower() else 1  # several playing: Spotify, then browsers
+        pick = (next((f for f in rows if f[8] == self.cur and f[1] == 'Playing'), None)
+                or min((f for f in rows if f[1] == 'Playing'), key=rank, default=None)
+                or next((f for f in rows if f[8] == self.cur), None) or rows[0])
+        name, st, pos, ln, title, artist, album, art, inst = pick
+        self.cur = inst
+
+        def num(x):
+            try:
+                return int(float(x)) / 1e6
+            except ValueError:
+                return None
+        return dict(playing=st == 'Playing', pos=num(pos), length=num(ln) or 0.0, title=title,
+                    artist=artist, album=album, art=art, name=name)
+
+    def control(self, cmd, *a):
+        if self.cur:
+            args = {'position': ['position', f'{a[0]:.2f}'] if a else []}.get(cmd, [cmd])
+            subprocess.run(['playerctl', '-p', self.cur] + args, capture_output=True, timeout=3)
+
+
+class WindowsSource:
+    """Windows 10/11: the system media controls (what the volume flyout shows), which cover the
+    Spotify app, Amazon Music, Apple Music, and Chrome / Edge / Firefox playing YouTube and others."""
+
+    def __init__(self):
+        try:
+            from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as M
+            self.streams = 'winrt.windows.storage.streams'
+        except ImportError:
+            try:
+                from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as M
+                self.streams = 'winsdk.windows.storage.streams'
+            except ImportError:
+                raise RuntimeError('follow mode on Windows needs: pip install winrt-runtime winrt-Windows.Media.Control '
+                                   'winrt-Windows.Foundation winrt-Windows.Foundation.Collections '
+                                   'winrt-Windows.Storage.Streams')
+        import asyncio
+        self.M, self.loop = M, asyncio.new_event_loop()
+        self.mgr = self.sess = self.cur = None
+        self.art_key, self.art = None, ''
+
+    @staticmethod
+    def _secs(v):
+        if v is None:
+            return 0.0
+        if hasattr(v, 'total_seconds'):
+            return v.total_seconds()
+        return getattr(v, 'duration', v) / 1e7  # 100 ns ticks
+
+    async def _snap(self, want):
+        if self.mgr is None:
+            self.mgr = await self.M.request_async()
+        ss = [x for x in self.mgr.get_sessions() if not want or want in x.source_app_user_model_id.lower()]
+
+        def playing(x):
+            return int(x.get_playback_info().playback_status) == 4  # PLAYING
+        pick = (next((x for x in ss if x.source_app_user_model_id == self.cur and playing(x)), None)
+                or next((x for x in ss if playing(x)), None)
+                or next((x for x in ss if x.source_app_user_model_id == self.cur), None) or (ss[0] if ss else None))
+        self.sess = pick
+        if not pick:
+            return None
+        self.cur = pick.source_app_user_model_id
+        props = await pick.try_get_media_properties_async()
+        tl = pick.get_timeline_properties()
+        pos = self._secs(tl.position)
+        length = self._secs(tl.end_time) - self._secs(tl.start_time)
+        on = playing(pick)
+        try:  # the position is as of the last update: move it on to now
+            if on and tl.last_updated_time:
+                pos += (datetime.datetime.now(datetime.timezone.utc) - tl.last_updated_time).total_seconds()
+        except Exception:
+            pass
+        key = (props.title, props.artist)
+        if props.thumbnail and key != self.art_key:
+            self.art_key, self.art = key, ''
+            try:
+                import importlib
+                st = importlib.import_module(self.streams)
+                stream = await props.thumbnail.open_read_async()
+                buf = st.Buffer(stream.size)
+                await stream.read_async(buf, buf.capacity, st.InputStreamOptions.READ_AHEAD)
+                path = os.path.join(tempfile.gettempdir(), 'pixelglow-cover.img')
+                with open(path, 'wb') as f:
+                    f.write(bytes(memoryview(buf)))
+                self.art = 'file://' + path + '#' + str(abs(hash(key)))
+            except Exception:
+                self.art = ''
+        return dict(playing=on, pos=pos, length=length, title=props.title, artist=props.artist,
+                    album=props.album_title, art=self.art, name=_bundle_name(self.cur))
+
+    def snapshot(self, want):
+        return self.loop.run_until_complete(self._snap(want))
+
+    async def _ctl(self, cmd, *a):
+        x = self.sess
+        if not x:
+            return
+        if cmd == 'position':
+            await x.try_change_playback_position_async(int(a[0] * 1e7))
+        else:
+            name = {'play': 'try_play_async', 'pause': 'try_pause_async', 'next': 'try_skip_next_async',
+                    'previous': 'try_skip_previous_async'}[cmd]
+            await getattr(x, name)()
+
+    def control(self, cmd, *a):
+        self.loop.run_until_complete(self._ctl(cmd, *a))
+
+
+class MacSource:
+    """macOS: `media-control` (brew install media-control) sees every app and browser;
+    without it, AppleScript covers the Spotify and Apple Music apps."""
+    SCRIPT = """set out to ""
+if application "Spotify" is running then
+  tell application "Spotify"
+    if player state is not stopped then set out to out & "Spotify" & tab & (player state as string) & tab & (player position as string) & tab & ((duration of current track) / 1000 as string) & tab & name of current track & tab & artist of current track & tab & album of current track & tab & artwork url of current track & linefeed
+  end tell
+end if
+if application "Music" is running then
+  tell application "Music"
+    if player state is not stopped then set out to out & "Music" & tab & (player state as string) & tab & (player position as string) & tab & (duration of current track as string) & tab & name of current track & tab & artist of current track & tab & album of current track & tab & "" & linefeed
+  end tell
+end if
+return out"""
+
+    def __init__(self):
+        self.mc = shutil.which('media-control')
+        if not self.mc and not shutil.which('osascript'):
+            raise RuntimeError('follow mode on macOS needs: brew install media-control')
+        self.cur, self.art_key, self.art, self.via = None, None, '', None
+
+    def _media_control(self, want):
+        r = subprocess.run([self.mc, 'get'], capture_output=True, text=True, timeout=3)
+        d = json.loads(r.stdout or 'null')
+        if not d or not d.get('title'):
+            return None
+        bid = d.get('bundleIdentifier') or d.get('parentApplicationBundleIdentifier') or ''
+        if want and want not in bid.lower():
+            return None
+        on = bool(d.get('playing'))
+        pos = d.get('elapsedTimeNow', d.get('elapsedTime')) or 0.0
+        try:
+            if on and 'elapsedTimeNow' not in d and d.get('timestamp'):
+                ts = datetime.datetime.fromisoformat(str(d['timestamp']).replace('Z', '+00:00'))
+                pos += (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+        except (ValueError, TypeError):
+            pass
+        key = (d.get('title'), d.get('artist'))
+        if d.get('artworkData') and key != self.art_key:
+            self.art_key = key
+            try:
+                path = os.path.join(tempfile.gettempdir(), 'pixelglow-cover.img')
+                with open(path, 'wb') as f:
+                    f.write(base64.b64decode(d['artworkData']))
+                self.art = 'file://' + path + '#' + str(abs(hash(key)))
+            except (ValueError, OSError):
+                self.art = ''
+        return dict(playing=on, pos=float(pos), length=float(d.get('duration') or 0), title=d.get('title', ''),
+                    artist=d.get('artist', ''), album=d.get('album', ''), art=self.art, name=_bundle_name(bid))
+
+    def _applescript(self, want):
+        r = subprocess.run(['osascript', '-e', self.SCRIPT], capture_output=True, text=True, timeout=3)
+        rows = [(l.split('\t') + [''] * 8)[:8] for l in r.stdout.splitlines() if l.strip()]
+        rows = [f for f in rows if not want or want in f[0].lower()]
+        if not rows:
+            return None
+        pick = next((f for f in rows if f[1] == 'playing'), rows[0])
+        self.cur = pick[0]
+
+        def num(x):
+            try:
+                return float(x.replace(',', '.'))
+            except ValueError:
+                return 0.0
+        return dict(playing=pick[1] == 'playing', pos=num(pick[2]), length=num(pick[3]), title=pick[4],
+                    artist=pick[5], album=pick[6], art=pick[7], name=pick[0].lower())
+
+    def snapshot(self, want):
+        if self.mc:
+            self.via = 'mc'
+            return self._media_control(want)
+        self.via = 'as'
+        return self._applescript(want)
+
+    def control(self, cmd, *a):
+        if self.via == 'mc':
+            args = {'play': ['play'], 'pause': ['pause'], 'next': ['next-track'], 'previous': ['previous-track'],
+                    'position': ['seek', f'{a[0]:.2f}'] if a else []}[cmd]
+            subprocess.run([self.mc] + args, capture_output=True, timeout=3)
+        elif self.cur:
+            verb = {'play': 'play', 'pause': 'pause', 'next': 'next track', 'previous': 'previous track',
+                    'position': f'set player position to {a[0]:.2f}' if a else ''}[cmd]
+            subprocess.run(['osascript', '-e', f'tell application "{self.cur}" to {verb}'], capture_output=True, timeout=3)
+
+
+def media_source():
+    if os.name == 'nt':
+        return WindowsSource()
+    if sys.platform == 'darwin':
+        return MacSource()
+    return PlayerctlSource()
+
+
+class Follow:
+    """Follows what another app is playing: the Spotify app, YouTube / YouTube Music / Amazon Music /
+    Apple Music in a browser, or their desktop apps, on Linux, Windows and macOS."""
+
+    def __init__(self, player, source=None):
+        self.want = (player or '').lower()
+        self.src = source or media_source()
         self.pos, self.t0, self.playing, self.length = 0.0, time.monotonic(), False, 0.0
         self.track, self.name, self.alive, self.cmd, self.proc = None, '', False, 'follow', None
         self.art = ''
         self.stop = False
+        self.todo = queue.Queue()  # play / pause / seek requests, run on the follow thread
         threading.Thread(target=self._loop, daemon=True).start()
 
     def now(self):
@@ -553,41 +807,33 @@ class Follow:
 
     def _loop(self):
         while not self.stop:
+            while not self.todo.empty():
+                try:
+                    self.src.control(*self.todo.get_nowait())
+                except Exception:
+                    pass
             try:
-                r = subprocess.run(self.base + ['metadata', '--format', self.FMT],
-                                   capture_output=True, text=True, timeout=2)
-                f = (r.stdout.rstrip('\n').split('\t') + [''] * 8)[:8] if r.returncode == 0 else None
+                f = self.src.snapshot(self.want)
             except Exception:
                 f = None
-            if not f or not f[3]:
+            if not f or not f.get('title'):
                 self.alive, self.playing = False, False
             else:
                 self.alive = True
-                st, pos, ln, title, artist, album, name, self.art = f
-                try:
-                    pos = int(float(pos)) / 1e6
-                except ValueError:
-                    pos = self.now()
-                playing = st == 'Playing'
-                track = (title, artist, album)
+                title, artist = tidy_track(f['title'], f.get('artist', ''))
+                pos = f['pos'] if f.get('pos') is not None else self.now()
+                playing = bool(f['playing'])
+                track = (title, artist, f.get('album') or '')
                 if track != self.track or playing != self.playing or abs(pos - self.now()) > 0.35:
                     self.pos, self.t0 = pos, time.monotonic()
-                self.playing, self.name = playing, name
-                try:
-                    self.length = int(float(ln)) / 1e6
-                except ValueError:
-                    self.length = 0.0
-                if not 0 < self.length < 6 * 3600:  # browsers report a huge number while still loading
-                    self.length = 0.0
+                self.playing, self.name, self.art = playing, f.get('name', ''), f.get('art') or ''
+                ln = f.get('length') or 0.0
+                self.length = ln if 0 < ln < 6 * 3600 else 0.0  # browsers report a huge number while loading
                 self.track = track
             time.sleep(0.4)
 
     def _run(self, *a):
-        try:
-            subprocess.Popen(self.base + list(a), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+        self.todo.put(a)
 
     def play(self):
         self._run('play')
@@ -599,7 +845,7 @@ class Follow:
 
     def seek(self, s, end):
         s = max(0.0, min(s, end) if end else s)
-        self._run('position', f'{s:.2f}')
+        self._run('position', s)
         self.pos, self.t0 = s, time.monotonic()
 
     def ended(self):
@@ -1422,6 +1668,49 @@ def tags(path):
     return t.get('title', ''), t.get('artist', ''), t.get('album', '')
 
 
+class Terminal:
+    """Raw keys and screen output on Linux, macOS and Windows."""
+
+    def __init__(self):
+        self.win = os.name == 'nt'
+        if self.win:
+            import ctypes, msvcrt
+            self.m = msvcrt
+            k = ctypes.windll.kernel32
+            k.SetConsoleOutputCP(65001)
+            h, mode = k.GetStdHandle(-11), ctypes.c_uint32()
+            if k.GetConsoleMode(h, ctypes.byref(mode)):
+                k.SetConsoleMode(h, mode.value | 0x0004)  # understand colour/escape codes
+        else:
+            import termios, tty
+            self.termios, self.fd = termios, sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+
+    def write(self, s):
+        sys.stdout.buffer.write(s if isinstance(s, bytes) else s.encode('utf-8'))
+        sys.stdout.buffer.flush()
+
+    def read(self, wait):
+        if not self.win:
+            return os.read(self.fd, 64) if select.select([self.fd], [], [], wait)[0] else b''
+        end, out = time.monotonic() + wait, b''
+        while True:
+            while self.m.kbhit():
+                ch = self.m.getwch()
+                if ch in ('\x00', '\xe0'):  # arrow keys
+                    out += {'H': b'\x1b[A', 'P': b'\x1b[B', 'M': b'\x1b[C', 'K': b'\x1b[D'}.get(self.m.getwch(), b'')
+                else:
+                    out += ch.encode('utf-8', 'ignore')
+            if out or time.monotonic() >= end:
+                return out
+            time.sleep(0.01)
+
+    def close(self):
+        if not self.win:
+            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
+
+
 def main():
     ap = argparse.ArgumentParser(description='Synced lyrics in your terminal.', usage=__doc__)
     ap.add_argument('files', nargs='*')
@@ -1434,9 +1723,11 @@ def main():
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit('pixelglow: run this in a terminal.')
     if o.follow or o.player:
-        if not shutil.which('playerctl'):
-            sys.exit('pixelglow: follow mode needs playerctl. Install it: sudo apt install playerctl')
-        app = App('', None, None, follow=Follow(o.player), dirs=dirs, web=not o.no_web)
+        try:
+            src = media_source()
+        except RuntimeError as e:
+            sys.exit(f'pixelglow: {e}')
+        app = App('', None, None, follow=Follow(o.player, src), dirs=dirs, web=not o.no_web)
         audio = None
     else:
         lyr, audio = pick_files(o.files)
@@ -1460,12 +1751,10 @@ def main():
             app.sync = -1
             app.take(text, 'lrclib.net')
 
-    fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    term = Terminal()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    os.write(1, b'\x1b[?1049h\x1b[?25l\x1b[2J')
+    term.write(b'\x1b[?1049h\x1b[?25l\x1b[2J')
     try:
-        tty.setcbreak(fd)
         if app.sync < 0 and not isinstance(app.clock, Follow):
             if not audio:
                 app.clock.pos = 18.5  # open mid-song so the demo shows off at once
@@ -1476,12 +1765,12 @@ def main():
             W, H = shutil.get_terminal_size((80, 24))
             if W >= 30 and H >= 10:
                 app.tick()
-                os.write(1, app.frame(W, H, t0 - start).encode())
+                term.write(app.frame(W, H, t0 - start))
             else:
-                os.write(1, b'\x1b[H\x1b[2J\x1b[0mMake the window bigger')
-            wait = max(0.0, 1 / fps - (time.monotonic() - t0))
-            if select.select([fd], [], [], wait)[0]:
-                app.key(os.read(fd, 64))
+                term.write(b'\x1b[H\x1b[2J\x1b[0mMake the window bigger')
+            keys = term.read(max(0.0, 1 / fps - (time.monotonic() - t0)))
+            if keys:
+                app.key(keys)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1489,8 +1778,8 @@ def main():
             app.clock.stop = True
         else:
             app.clock.pause()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        os.write(1, b'\x1b[0m\x1b[?25h\x1b[?1049l')
+        term.close()
+        term.write(b'\x1b[0m\x1b[?25h\x1b[?1049l')
 
 
 if __name__ == '__main__':

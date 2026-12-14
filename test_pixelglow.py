@@ -215,6 +215,10 @@ class TermuxInstaller(unittest.TestCase):
                 self.assertEqual(f.read(8), b'\x89PNG\r\n\x1a\n')
             for path, mode in ((sc, 0o700), (os.path.join(sc, 'icons'), 0o700), (os.path.join(sc, 'pixelglow'), 0o700)):
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode, path)
+            dyn = os.path.join(home, '.termux', 'widget', 'dynamic_shortcuts', 'pixelglow')
+            with open(dyn) as f:
+                self.assertEqual(f.read(), script)
+            self.assertTrue(os.access(dyn, os.X_OK))
             self.assertFalse(os.path.isdir(os.path.join(sc, 'tasks')))  # a foreground shortcut
 
 

@@ -93,7 +93,9 @@ How it knows what's playing:
 **Home-screen icon with the pixelglow logo:** with Termux:Widget installed, long-press the
 home screen › Widgets › Termux:Widget › **Termux shortcut** (the 1×1 one), and pick
 `pixelglow`. The installer puts the logo in `~/.shortcuts/icons/`, so that shortcut shows it
-(the bigger list widget shows names only). On Android 12 and later, if tapping it does
+(the bigger list widget shows names only). If your phone doesn't offer the 1×1 one, open the
+Termux:Widget app, tap **CREATE SHORTCUTS**, then long-press the Termux:Widget app icon and
+drag `pixelglow` to the home screen. On Android 12 and later, if tapping it does
 nothing, allow Termux "Display over other apps" in Android's settings.
 After updating (`git pull`), run `sh install-termux.sh` again.
 

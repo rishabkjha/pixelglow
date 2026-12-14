@@ -17,6 +17,10 @@ mkdir -p "$HOME/.shortcuts/icons"
 cp "$here/assets/pixelglow.png" "$HOME/.shortcuts/icons/pixelglow.png"
 chmod 700 "$HOME/.shortcuts" "$HOME/.shortcuts/icons"
 chmod 600 "$HOME/.shortcuts/icons/pixelglow.png"
+# The same shortcut for the Termux:Widget app's CREATE SHORTCUTS button (phones that hide the 1x1 widget)
+mkdir -p "$HOME/.termux/widget/dynamic_shortcuts"
+cp "$HOME/.shortcuts/pixelglow" "$HOME/.termux/widget/dynamic_shortcuts/pixelglow"
+chmod 700 "$HOME/.termux/widget" "$HOME/.termux/widget/dynamic_shortcuts" "$HOME/.termux/widget/dynamic_shortcuts/pixelglow"
 # Extra keys for the controls, unless you already set your own
 props="$HOME/.termux/termux.properties"
 if [ ! -f "$props" ] || ! grep -q '^extra-keys' "$props"; then

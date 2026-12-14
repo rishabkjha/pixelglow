@@ -80,6 +80,7 @@ def _grow(g):
 
 
 FONT_L = {k: _grow(v) for k, v in FONT.items()}
+FONT_T = {k: [v[0], v[1], v[2], v[2], v[3], v[4]] for k, v in FONT.items()}  # one pixel taller, same width
 
 # ---------- Hindi in English letters (Hinglish), the way people type lyrics ----------
 DV_CONS = dict(zip('कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह',
@@ -824,8 +825,11 @@ class Follow:
                 pos = f['pos'] if f.get('pos') is not None else self.now()
                 playing = bool(f['playing'])
                 track = (title, artist, f.get('album') or '')
-                if track != self.track or playing != self.playing or abs(pos - self.now()) > 0.35:
-                    self.pos, self.t0 = pos, time.monotonic()
+                off = pos - self.now()
+                if track != self.track or playing != self.playing or abs(off) > 0.35:
+                    self.pos, self.t0 = pos, time.monotonic()  # a real jump: follow it at once
+                elif abs(off) > 0.04:  # small drift: ease it in instead of jumping
+                    self.pos, self.t0 = self.now() + off * 0.5, time.monotonic()
                 self.playing, self.name, self.art = playing, f.get('name', ''), f.get('art') or ''
                 ln = f.get('length') or 0.0
                 self.length = ln if 0 < ln < 6 * 3600 else 0.0  # browsers report a huge number while loading
@@ -1023,6 +1027,27 @@ def big_shape(text, width):
         if n:
             out.append([])
         out += half_blocks(px[:6] if len(px) <= 7 else px, owner)
+    return out
+
+
+def big_shape_pop(text, width, pop):
+    """The current line in big pixel letters, with word `pop` drawn one pixel taller (growing
+    upward from the same baseline) so it pops without moving any other word."""
+    a = pixel_rows(text, width, FONT)
+    if a is None or len(a) > 3:
+        return None
+    b = pixel_rows(text, width, FONT_T)
+    out = []
+    for n, ((pa, owner), (pb, _)) in enumerate(zip(a, b)):
+        rows = [[False] * len(owner)] + [r[:] for r in pa[:5]]  # normal letters sit on rows 1-5
+        if pop >= 0:
+            for x, o in enumerate(owner):
+                if o == pop:
+                    for y in range(6):
+                        rows[y][x] = pb[y][x]
+        if n:
+            out.append([])
+        out += half_blocks(rows, owner)
     return out
 
 
@@ -1310,14 +1335,17 @@ class App:
             c._run('next' if k in b'nN' else 'previous')
 
     # ----- drawing -----
-    def shape(self, i, active, width):
-        key = (i, active, width)
+    def shape(self, i, active, width, pop=-1):
+        key = (i, active, width, pop if active else -1)
         if key not in self.cache:
             t, w = self.lines[i]
             if not w:
                 s = [[('●', 0), (' ', -1), (' ', -1), ('●', 1), (' ', -1), (' ', -1), ('●', 2)]]
+            elif active:
+                s = big_shape_pop(w, width, pop) or big_shape(w, width)
             else:
-                s = big_shape(w, width) if active else self.one_row(w, width)
+                s = self.one_row(w, width)
+            if w:
                 s = s or small_shape(w, width)
             self.cache[key] = s
         return self.cache[key]
@@ -1328,12 +1356,15 @@ class App:
         key = (focus, W, bottom, id(self.lines), len(self.lines))
         if key == self.lay_key:
             return self.lay
+        if getattr(self, 'homes_for', None) != key[1:]:
+            self.homes, self.homes_for = {}, key[1:]
+        self.homes.pop(focus - 1, None)  # the line just sung finds a new spot (usually above)
         mid = top + (bottom - top) // 2
         lay, rects = {}, []
         if 0 <= focus < len(self.lines):
             shp = self.shape(focus, True, width)
             h, w = len(shp), max((len(r) for r in shp), default=0)
-            x, y = (W - w) // 2, mid - h // 2
+            x, y = (W - w) // 2, mid - (h + 1) // 2
             lay[focus] = (x, y)
             rects.append((0, y - 2, W, y + h + 2))  # keep a clear band above and below the main line
         near = [i for i in range(max(0, focus - 2), min(len(self.lines), focus + 4))
@@ -1341,7 +1372,14 @@ class App:
         for i in sorted(near, key=lambda i: abs(i - focus) + (0.5 if i < focus else 0)):
             shp = self.shape(i, False, small_w)
             h, w = len(shp), max((len(r) for r in shp), default=0)
-            rnd = random.Random(i * 7919 + W * 31 + bottom)
+            home = self.homes.get(i)
+            if home:
+                r = (home[0] - 3, home[1] - 1, home[0] + w + 3, home[1] + h + 1)
+                if all(r[2] <= q[0] or r[0] >= q[2] or r[3] <= q[1] or r[1] >= q[3] for q in rects):
+                    lay[i] = home
+                    rects.append(r)
+                    continue
+            rnd = random.Random(i * 7919 + W * 31 + bottom + len(self.homes))
             for _ in range(80):
                 below = (i > focus) == (rnd.random() < 0.8)  # coming lines mostly below, past ones above
                 y0, y1 = (mid + 1, bottom - h) if below else (top, mid - h)
@@ -1352,7 +1390,7 @@ class App:
                 x, y = rnd.randint(2, W - w - 3), rnd.randint(y0, y1)
                 r = (x - 3, y - 1, x + w + 3, y + h + 1)
                 if all(r[2] <= q[0] or r[0] >= q[2] or r[3] <= q[1] or r[1] >= q[3] for q in rects):
-                    lay[i] = (x, y)
+                    lay[i] = self.homes[i] = (x, y)
                     rects.append(r)
                     break
         self.lay_key, self.lay = key, lay
@@ -1427,7 +1465,12 @@ class App:
                 act = i
             else:
                 break
-        if act != self.act:
+        if 0 <= self.act < len(self.lines) and act == self.act - 1 and lt > self.lines[self.act][0] - 0.6:
+            act = self.act  # a small correction from the player must not flip back a line
+        dt = min(0.25, max(0.0, wall - getattr(self, 'last_wall', wall)))
+        self.last_wall = wall
+        changed = act != self.act
+        if changed:
             self.act = act
 
         focus = self.sync if self.sync >= 0 else act
@@ -1436,14 +1479,22 @@ class App:
         lay = self.layout(focus, W, width, small_w, top, bottom)
         if self.anim_for is not self.lines:
             self.anim, self.anim_for = {}, self.lines
+        if changed and 0 <= focus < len(self.lines) and focus in lay:
+            # a fast line, or one arriving mid-move: swap it in at the centre instead of flying it in
+            nxt = self.lines[focus + 1][0] if focus + 1 < len(self.lines) else math.inf
+            if nxt - self.lines[focus][0] < 0.8 or wall - getattr(self, 'swap_at', -9) < 0.45:
+                tx, ty = lay[focus]
+                self.anim[focus] = [float(tx), float(ty), max(0.5, self.anim.get(focus, [0, 0, 0])[2])]
+            self.swap_at = wall
+        move, fade_in, fade_out = 1 - math.exp(-dt * 4.5), 1 - math.exp(-dt * 4), math.exp(-dt * 4)
         for i, (tx, ty) in lay.items():  # glide toward the new spots, fade in
             p = self.anim.setdefault(i, [float(tx), float(ty), 0.0])
-            p[0] += (tx - p[0]) * 0.2
-            p[1] += (ty - p[1]) * 0.2
-            p[2] += (1 - p[2]) * 0.18
+            p[0] += (tx - p[0]) * move
+            p[1] += (ty - p[1]) * move
+            p[2] += (1 - p[2]) * fade_in
         for i in list(self.anim):  # lines no longer near the current one fade out
             if i not in lay:
-                self.anim[i][2] *= 0.8
+                self.anim[i][2] *= fade_out * (0.6 if i == focus - 1 else 1)
                 if self.anim[i][2] < 0.03:
                     del self.anim[i]
 
@@ -1457,7 +1508,14 @@ class App:
                 ws, at = word_spans(w)
                 span = min(stop - t0, max(1.6, len(ws) * 0.42))
                 p = (lt - t0) / max(span, 0.1)
-                lit_at = [p >= a for a in at]
+                n = sum(p >= a for a in at)
+                la, ln_, lt_ = getattr(self, 'lit_state', (-1, 0, 0))
+                if la == act and n < ln_ and lt > lt_ - 1.0:
+                    n = ln_  # only a real backwards seek turns words off again
+                self.lit_state = (act, n, lt)
+                lit_at = [k < n for k in range(len(at))]
+                if getattr(self, 'pop_word', None) != (act, n):
+                    self.pop_word, self.pop_t = (act, n), wall
             else:
                 p = (lt - t0) / max(stop - t0, 0.1)
                 lit_at = [p > k / 3 + 0.05 for k in range(3)]
@@ -1467,7 +1525,10 @@ class App:
                 continue
             t0, w = self.lines[i]
             px, py, vis = self.anim[i]
-            shp = self.shape(i, i == focus, width if i == focus else small_w)
+            pop = -1
+            if i == act and self.sync < 0 and w and lit_at and any(lit_at) and wall - getattr(self, 'pop_t', -9) < 0.28:
+                pop = sum(lit_at) - 1  # the word that just lit stands a pixel taller for a moment
+            shp = self.shape(i, i == focus, width if i == focus else small_w, pop)
             X, Y = int(round(px)), int(round(py))
             d = i - focus
             if self.sync >= 0:
@@ -1489,7 +1550,7 @@ class App:
                     if ch == ' ':
                         continue
                     if i == act and self.sync < 0 and lit_at is not None and wi >= 0:
-                        a = 1.0 if lit_at[wi] else 0.42
+                        a = (1.0 if wi == pop or wi == sum(lit_at) - 1 else 0.9) if lit_at[wi] else 0.42
                         if not w and lit_at[wi]:
                             a = 0.75 + 0.25 * math.sin(wall * 3)
                     else:
@@ -1617,8 +1678,16 @@ class App:
             out.append('\x1b[0m')
             if yy < H - 1:
                 out.append('\r\n')
-        out.append('\x1b[?2026l')
-        return ''.join(out)
+        rows = ''.join(out[1:]).split('\r\n')
+        if getattr(self, 'prev_rows', None) is None or len(self.prev_rows) != len(rows) or self.prev_w != W:
+            self.prev_rows, self.prev_w = [None] * len(rows), W
+        diff = ['\x1b[?2026h']
+        for y, row in enumerate(rows):
+            if row != self.prev_rows[y]:
+                diff.append(f'\x1b[{y + 1};1H' + row)
+                self.prev_rows[y] = row
+        diff.append('\x1b[?2026l')
+        return ''.join(diff)
 
     def tick(self):
         c = self.clock
@@ -1759,7 +1828,7 @@ def main():
             if not audio:
                 app.clock.pos = 18.5  # open mid-song so the demo shows off at once
             app.clock.play()
-        fps, start = 15, time.monotonic()
+        fps, start = 30, time.monotonic()
         while app.running:
             t0 = time.monotonic()
             W, H = shutil.get_terminal_size((80, 24))
@@ -1768,6 +1837,7 @@ def main():
                 term.write(app.frame(W, H, t0 - start))
             else:
                 term.write(b'\x1b[H\x1b[2J\x1b[0mMake the window bigger')
+                app.prev_rows = None  # redraw everything once it is big enough again
             keys = term.read(max(0.0, 1 / fps - (time.monotonic() - t0)))
             if keys:
                 app.key(keys)

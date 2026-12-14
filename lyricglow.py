@@ -72,6 +72,84 @@ FONT['.'] = ['.', '.', '.', '.', '#']
 FONT[','] = ['.', '.', '.', '#', '#']
 FONT["'"] = ['#', '#', '.', '.', '.']
 
+
+def _grow(g):
+    """The same glyph about 1.2x larger (4x6): repeat the middle column and the middle row."""
+    xs = [0, 1, 1, 2] if len(g[0]) == 3 else list(range(len(g[0])))
+    return [''.join(g[y][x] for x in xs) for y in (0, 1, 2, 2, 3, 4)]
+
+
+FONT_L = {k: _grow(v) for k, v in FONT.items()}
+
+# ---------- Hindi in English letters (Hinglish), the way people type lyrics ----------
+DV_CONS = dict(zip('कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह',
+                   'k kh g gh n ch chh j jh n t th d dh n t th d dh n p ph b bh m y r l v sh sh s h'.split()))
+DV_NUKTA = {'क': 'q', 'ख': 'kh', 'ग': 'gh', 'ज': 'z', 'ड': 'r', 'ढ': 'rh', 'फ': 'f', 'य': 'y'}
+DV_PRE = {chr(0x0958 + k): c for k, c in enumerate('\u0915\u0916\u0917\u091c\u0921\u0922\u092b\u092f')}  # precomposed nukta letters
+DV_VOW = dict(zip('अआइईउऊऋएऐओऔऑऍ', 'a aa i ee u oo ri e ai o au o e'.split()))
+DV_MATRA = dict(zip('ािीुूृेैोौॉॅ', 'aa i ee u oo ri e ai o au o e'.split()))
+LABIAL = set('पफबभम')
+
+
+def hinglish_word(w):
+    w = ''.join(DV_PRE.get(c, c) + ('़' if c in DV_PRE else '') for c in w)
+    units = []  # [consonant, vowel, inherent?, nasal, next consonant char]
+    i = 0
+    while i < len(w):
+        c = w[i]
+        if c in DV_CONS:
+            cons = DV_CONS[c]
+            if i + 1 < len(w) and w[i + 1] == '़':
+                cons = DV_NUKTA.get(c, cons)
+                i += 1
+            nxt = w[i + 1] if i + 1 < len(w) else ''
+            if nxt in DV_MATRA:
+                units.append([cons, DV_MATRA[nxt], False, '', c])
+                i += 2
+            elif nxt == '्':
+                units.append([cons, '', False, '', c])
+                i += 2
+            else:
+                units.append([cons, 'a', True, '', c])
+                i += 1
+        elif c in DV_VOW:
+            v = DV_VOW[c]
+            if units and units[-1][1] and c in 'एऐ':
+                v = 'y' + v  # खिलाए -> khilaaye
+            units.append(['', v, False, '', ''])
+            i += 1
+        elif c in 'ंँ' and units:
+            units[-1][3] = 'n'
+            i += 1
+        elif c == 'ः' and units:
+            units[-1][3] += 'h'
+            i += 1
+        else:
+            i += 1
+    n = len(units)
+    if n > 1 and units[-1][2] and units[-1][0] and units[-2][1]:
+        units[-1][1] = ''  # drop the final 'a': हम -> ham
+    for k in range(n - 2, 0, -1):  # V C a C V -> drop the middle 'a': समझना -> samajhna
+        if (units[k][2] and units[k][1] and not units[k][3] and units[k - 1][1]
+                and units[k + 1][0] and units[k + 1][1]):
+            units[k][1] = ''
+    out = ''
+    for k, (cons, v, _, nas, ch) in enumerate(units):
+        if k == n - 1:  # नंगा -> nanga, भी -> bhi, तू -> tu
+            v = {'aa': 'a' if n > 1 else 'aa', 'ee': 'i', 'oo': 'u'}.get(v, v)
+        if nas.startswith('n') and k + 1 < n and units[k + 1][4] in LABIAL:
+            nas = 'm' + nas[1:]
+        out += cons + v + nas
+    return out
+
+
+def hinglish(text):
+    """Devanagari words to casual Hinglish; everything else is left as it is."""
+    if not re.search('[\u0900-\u097f]', text):
+        return text
+    text = text.replace('।', '.').replace('॥', '.')
+    return re.sub('[\u0900-\u097f]+', lambda m: hinglish_word(m[0]), text).lower()
+
 THEMES = [  # name, base colour, four drifting colour blobs
     ('dusk', (40, 24, 62), [(255, 120, 90), (140, 60, 210), (40, 140, 210), (250, 190, 110)]),
     ('ocean', (8, 30, 52), [(0, 180, 200), (40, 90, 230), (120, 220, 200), (20, 60, 150)]),
@@ -530,6 +608,7 @@ class Follow:
 
 # ---------- drawing helpers ----------
 def fold(s):
+    s = s.translate(str.maketrans('‘’´`“”–—…', "''''\"\"--.")).replace('...', '.')
     return ''.join(c for c in unicodedata.normalize('NFKD', s.upper()) if not unicodedata.combining(c))
 
 
@@ -564,7 +643,7 @@ def wrap_words(ws, width, size):
 
 def small_shape(text, width):
     """Plain text rows: list of rows, each a list of (char, word index)."""
-    ws, _ = word_spans(text)
+    ws, _ = word_spans(hinglish(text))
     rows = wrap_words(ws, width, len) or [[i] for i in range(len(ws))]
     out = []
     for r in rows:
@@ -577,8 +656,9 @@ def small_shape(text, width):
     return out
 
 
-def big_width(w):
-    return 2 if w == ' ' else sum(len(FONT[c][0]) + 1 for c in w) - 1
+def big_width(w, font=None):
+    font = font or FONT
+    return 2 if w == ' ' else sum(len(font[c][0]) + 1 for c in w) - 1
 
 
 def sextant(b):
@@ -588,51 +668,131 @@ def sextant(b):
     return chr(0x1FB00 + b - 1 - (b > 21) - (b > 42))
 
 
-def mini_shape(text, width):
-    """Small pixel letters (same font, 2x3 pixels per cell): two terminal rows per text row."""
-    rows = pixel_rows(text, width * 2)
-    if rows is None or len(rows) > 3:
+def half_blocks(px, owner):
+    """Pixel rows -> terminal rows of half-block cells (1x2 pixels per cell)."""
+    if len(px) % 2:
+        px = px + [[False] * len(owner)]
+    return [[(' ▀▄█'[px[y][x] + 2 * px[y + 1][x]], owner[x]) for x in range(len(owner))]
+            for y in range(0, len(px), 2)]
+
+
+def sextant_blocks(px, owner):
+    """Pixel rows -> terminal rows of sextant cells (2x3 pixels per cell)."""
+    w = len(owner) + len(owner) % 2
+    px = [r + [False] * (w - len(r)) for r in px]
+    px += [[False] * w] * (-len(px) % 3)
+    owner = owner + [-1] * (w - len(owner))
+    out = []
+    for y in range(0, len(px), 3):
+        cells = []
+        for x in range(0, w, 2):
+            b = sum(1 << (dy * 2 + dx) for dy in range(3) for dx in range(2) if px[y + dy][x + dx])
+            cells.append((sextant(b), owner[x] if owner[x] >= 0 else owner[x + 1]))
+        out.append(cells)
+    return out
+
+
+# Lines the 3x5 font can't draw (Hindi and other scripts) are drawn with a real font, shaped
+# properly by Pillow (raqm), and turned into the same block pixels. Sizes are font pixels.
+BIG_PX, MINI_PX = 13, 10
+_fonts = {}
+
+
+def script_font(ch, size):
+    key = (ord(ch) >> 7, size)
+    if key not in _fonts:
+        _fonts[key] = None
+        try:
+            from PIL import ImageFont, features
+            path = subprocess.run(['fc-match', '-f', '%{file}', f':charset={ord(ch):x}:weight=bold'],
+                                  capture_output=True, text=True, timeout=5).stdout.strip()
+            eng = ImageFont.Layout.RAQM if features.check('raqm') else ImageFont.Layout.BASIC
+            _fonts[key] = ImageFont.truetype(path, size, layout_engine=eng)
+        except Exception:
+            pass
+    return _fonts[key]
+
+
+def raster_rows(text, width, size):
+    """Like pixel_rows, for any script: (pixel rows, word index per column) per wrapped row."""
+    text = hinglish(text)
+    ws = text.split()
+    odd = next((c for c in text if ord(c) > 0x2FF and not unicodedata.combining(c)), None)
+    font = script_font(odd, size) if odd else None
+    if not ws or not font:
+        return None
+    from PIL import Image, ImageDraw
+    rows = wrap_words(ws, width, lambda w: int(font.getlength(w)) + 1)
+    if rows is None:
         return None
     out = []
-    for px, owner in rows:
-        if len(owner) % 2:
-            for row in px:
-                row.append(False)
-            owner.append(-1)
-        for y in (0, 3):
-            cells = []
-            for x in range(0, len(owner), 2):
-                b = sum(1 << (dy * 2 + dx) for dy in range(3) for dx in range(2) if px[y + dy][x + dx])
-                cells.append((sextant(b), owner[x] if owner[x] >= 0 else owner[x + 1]))
-            out.append(cells)
+    for r in rows:
+        line = ' '.join(ws[i] for i in r)
+        x0, y0, x1, y1 = font.getbbox(line)
+        im = Image.new('L', (x1 + 4, y1 + 4), 0)
+        ImageDraw.Draw(im).text((2, 2), line, font=font, fill=255)
+        bb = im.getbbox()
+        if not bb:
+            return None
+        im = im.crop((bb[0], 0, bb[2], bb[3]))
+        top = min(bb[1], 2)  # keep the line's top consistent, trim only empty space
+        im = im.crop((0, top, im.width, im.height))
+        w, h = im.size
+        data = im.load()
+        px = [[data[x, y] > 100 for x in range(w)] for y in range(h)]
+        starts, at = [], 0  # where each word begins, to light words one by one
+        for k, i in enumerate(r):
+            starts.append((int(font.getlength(' '.join(ws[j] for j in r[:k]) + (' ' if k else ''))) - bb[0] + 2, i))
+        owner = [max((i for s, i in starts if s <= x), default=r[0]) for x in range(w)]
+        out.append((px, owner))
     return out
+
+
+def mini_shape(text, width):
+    """Small pixel letters: two terminal rows per text row (other scripts: drawn smaller)."""
+    for font in (FONT_L, FONT):  # 1.2x larger letters when they fit, else the original size
+        rows = pixel_rows(text, width * 2, font)
+        if rows is not None and len(rows) <= 3:
+            return [cells for px, owner in rows for cells in sextant_blocks(px[:6], owner)]
+    rows = raster_rows(text, width, MINI_PX)
+    if rows is None or len(rows) > 3:
+        return None
+    return [cells for px, owner in rows for cells in half_blocks(px, owner) + [[]]][:-1]
 
 
 def big_shape(text, width):
     """Large half-block letters, three terminal rows per text row; None if it can't fit."""
-    rows = pixel_rows(text, width)
-    if rows is None or len(rows) > 3:
-        return None
+    rows = None
+    for font in (FONT_L, FONT):
+        rows = pixel_rows(text, width, font)
+        if rows is not None and len(rows) <= 3:
+            break
+        rows = None
+    if rows is None:
+        rows = raster_rows(text, width, BIG_PX)
+        if rows is None or len(rows) > 2:
+            return None
     out = []
     for n, (px, owner) in enumerate(rows):
         if n:
             out.append([])
-        for y in (0, 2, 4):
-            out.append([(' ▀▄█'[px[y][x] + 2 * px[y + 1][x]], owner[x]) for x in range(len(owner))])
+        out += half_blocks(px[:6] if len(px) <= 7 else px, owner)
     return out
 
 
-def pixel_rows(text, width):
-    """Lay text out in the 3x5 pixel font: per wrapped row, (pixel rows, word index per column)."""
-    ws = fold(text).split()
-    if not ws or any(c not in FONT for w in ws for c in w):
+def pixel_rows(text, width, font=None):
+    """Lay text out in the pixel font: per wrapped row, (pixel rows, word index per column)."""
+    font = font or FONT
+    ws = fold(hinglish(text)).split()
+    if not ws or any(c not in font for w in ws for c in w):
         return None
-    rows = wrap_words(ws, width, big_width)
+    rows = wrap_words(ws, width, lambda w: big_width(w, font))
     if rows is None:
         return None
+    gh = len(font['A'])
     out = []
     for n, r in enumerate(rows):
-        px = [[] for _ in range(6)]  # 5 pixel rows plus an empty one
+        px = [[] for _ in range(gh + 1)]  # glyph rows plus an empty one
         owner = []
         for k, i in enumerate(r):
             if k:
@@ -640,14 +800,14 @@ def pixel_rows(text, width):
                     row += [False, False]
                 owner += [-1, -1]
             for j, ch in enumerate(ws[i]):
-                g = FONT[ch]
+                g = font[ch]
                 if j:
                     for row in px:
                         row.append(False)
                     owner.append(-1)
-                for y in range(5):
+                for y in range(gh):
                     px[y] += [c == '#' for c in g[y]]
-                px[5] += [False] * len(g[0])
+                px[gh] += [False] * len(g[0])
                 owner += [i] * len(g[0])
         out.append((px, owner))
     return out
@@ -734,9 +894,23 @@ class App:
             return 'album colours' if self.album_pal else THEMES[self.fallback][0]
         return THEMES[self.theme][0]
 
+    def lyrics_length(self):
+        """The song length the lyrics were saved for, else the last line plus a little."""
+        try:
+            v = float(getattr(self, 'lyr_meta', {}).get('length', 0))
+            if 30 < v < 1200:
+                return v
+        except ValueError:
+            pass
+        ts = [t for t, _ in self.lines if math.isfinite(t)]
+        return max(ts) + 10 if ts else 0.0
+
     def length(self):
         if isinstance(self.clock, Follow):
-            return self.clock.length or 3600.0
+            n = self.clock.length
+            if not n or n > 1200:  # browsers sometimes report nothing, or nonsense
+                return self.lyrics_length() or n or 3600.0
+            return n
         if self.clock.length:
             return self.clock.length
         if self.sync >= 0:
@@ -759,6 +933,7 @@ class App:
 
     def take(self, text, src):
         meta, lines, synced = parse(text)
+        self.lyr_meta = meta
         if not synced and lines:
             n, end = len(lines), self.length()
             end = end if end < 3600 else n * 4 + 8
@@ -1061,8 +1236,8 @@ class App:
                     else:
                         a = base_a
                     pts.append((yy, X + x, ch, a * vis * fade))
-            if i == focus and pts:
-                for yy, xx, ch, a in pts:  # drop shadow, one cell down and right
+            if i == focus and pts and all(c in '▀▄█▌▐' or 0x1FB00 <= ord(c) <= 0x1FB3B for _, _, c, _ in pts):
+                for yy, xx, ch, a in pts:  # drop shadow (pixel letters only), one cell down and right
                     if yy + 1 < bottom:
                         put(yy + 1, xx + 1, ch, -0.6 * vis)
                 glow = (min(p[1] for p in pts), min(p[0] for p in pts),

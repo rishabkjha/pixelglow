@@ -55,6 +55,10 @@ Options: `--lyrics-dir DIR` (your own `Artist - Title.lrc` files, default `~/Mus
 3. NetEase Cloud Music, when LRCLIB has nothing, only untimed lyrics, or no version
    of the right length (it covers many live versions).
 
+Hindi lines in Devanagari are shown in English letters (Hinglish), the way lyrics are
+usually typed, so they can use the pixel font. Other scripts are drawn with a system
+font (needs Pillow) and turned into the same block pixels.
+
 Lyrics found online are cached in `~/.cache/lyricglow`.
 
 Looks best in a truecolor terminal such as GNOME Terminal.

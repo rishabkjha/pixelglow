@@ -54,7 +54,7 @@ Each installer adds pixelglow to the system's app search with its icon, plus a
 | Linux | `./install-linux.sh` | Activities / app search, `pixelglow --follow` |
 | Windows 11 (untested) | `powershell -ExecutionPolicy Bypass -File install-windows.ps1` | Start menu search; asks before installing the Python packages |
 | macOS (untested) | `sh install-macos.sh` | Spotlight and Launchpad (`~/Applications/pixelglow.app`) |
-| Android / Termux (untested) | `sh install-termux.sh` | the `pixelglow` command, and a Termux:Widget home-screen shortcut |
+| Android / Termux | `sh install-termux.sh` | the `pixelglow` command, and a Termux:Widget home-screen shortcut |
 
 ### The big lyric font
 
@@ -63,7 +63,7 @@ rendered by Pillow and turned into block pixels. Without Pillow (`pip install pi
 or `sudo apt install python3-pil`) or a font, it falls back to the built-in 3x5 pixel font,
 which works everywhere.
 
-### Android, in Termux (untested on a real phone)
+### Android, in Termux (installed and run on one phone; exact sync untested)
 
 1. Install **Termux** and **Termux:API** from [F-Droid](https://f-droid.org) (not the Play
    Store versions); **Termux:Widget** too if you want a home-screen shortcut.
@@ -72,6 +72,7 @@ which works everywhere.
 3. In Termux:
 
    ```bash
+   pkg upgrade -y   # skipping this can break git ("libcrypto.so not found")
    pkg install git
    git clone https://github.com/rishabkjha/pixelglow && cd pixelglow
    sh install-termux.sh

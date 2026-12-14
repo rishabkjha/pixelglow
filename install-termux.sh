@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Installs pixelglow in Termux on Android (untested on a real phone). Run from this folder:
+# Installs pixelglow in Termux on Android. Run from this folder:
 #   sh install-termux.sh
 set -e
 here=$(cd "$(dirname "$0")" && pwd)

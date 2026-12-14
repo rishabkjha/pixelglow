@@ -1,0 +1,21 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Installs pixelglow in Termux on Android (untested on a real phone). Run from this folder:
+#   sh install-termux.sh
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+pkg install -y python python-pillow termux-api
+echo "Optional: pkg install mpv ffmpeg   (playing local audio files, album colours)"
+cp "$here/pixelglow.py" "$PREFIX/bin/pixelglow"
+chmod +x "$PREFIX/bin/pixelglow"
+# A home-screen shortcut through the Termux:Widget app (if you use it)
+mkdir -p "$HOME/.shortcuts"
+printf '#!/data/data/com.termux/files/usr/bin/sh\nexec pixelglow --follow\n' > "$HOME/.shortcuts/pixelglow"
+chmod +x "$HOME/.shortcuts/pixelglow"
+# Extra keys for the controls, unless you already set your own
+props="$HOME/.termux/termux.properties"
+if [ ! -f "$props" ] || ! grep -q '^extra-keys' "$props"; then
+  mkdir -p "$HOME/.termux"
+  echo "extra-keys = [['ESC','[',']','-','+','UP','SPACE'],['n','p','c','LEFT','DOWN','RIGHT','q']]" >> "$props"
+  termux-reload-settings 2>/dev/null || true
+fi
+echo "Done. Run: pixelglow --follow   (turn the phone sideways for bigger lyrics)"

@@ -138,6 +138,55 @@ class Windows(unittest.TestCase):
                 P.WindowsSource()
 
 
+DUMPSYS = """MEDIA SESSION SERVICE (dumpsys media_session)
+  Sessions Stack - have 2 sessions:
+    com.google.android.youtube/YouTube (userId=0)
+      ownerPid=4321, ownerUid=10150, userId=0
+      package=com.google.android.youtube
+      active=true
+      state=PlaybackState {state=2, position=5000, buffered position=0, speed=0.0, updated=1000000, actions=1, custom actions=[], active item id=-1, error=null}
+      metadata: size=7, description=Some video, Some channel, null
+    com.spotify.music/spotify-media-session (userId=0)
+      ownerPid=1234, ownerUid=10140, userId=0
+      package=com.spotify.music
+      active=true
+      state=PlaybackState {state=3, position=81264, buffered position=0, speed=1.0, updated=%d, actions=1, custom actions=[], active item id=-1, error=null}
+      metadata: size=12, description=KODAK, Seedhe Maut, KODAK - EP
+"""
+
+
+class Android(unittest.TestCase):
+    def test_dumpsys(self):
+        src = P.AndroidSource.__new__(P.AndroidSource)
+        src.run, src.cur, src.mode = ['rish', '-c'], None, 'shell'
+        now = P.AndroidSource.boot_ms()
+        with mock.patch.object(P.subprocess, 'run', return_value=Proc(DUMPSYS % int(now - 2000))) as run:
+            f = src.snapshot('')
+            self.assertEqual((f['title'], f['artist'], f['album'], f['name'], f['playing']),
+                             ('KODAK', 'Seedhe Maut', 'KODAK - EP', 'music', True))
+            self.assertAlmostEqual(f['pos'], 83.26, delta=0.3)
+            src.control('next')
+            self.assertEqual(run.call_args[0][0], ['rish', '-c', 'cmd media_session dispatch next'])
+            self.assertEqual(src.snapshot('youtube')['title'], 'Some video')
+
+    def test_notifications(self):
+        src = P.AndroidSource.__new__(P.AndroidSource)
+        src.run, src.cur, src.mode, src.last, src.last_at, src.track_at = None, None, 'notify', None, 0.0, 0.0
+        ns = [{'packageName': 'com.whatsapp', 'title': 'Mom', 'content': 'hi'},
+              {'packageName': 'com.spotify.music', 'title': 'Swah!', 'content': 'Seedhe Maut & Badshah'}]
+        with mock.patch.object(P.subprocess, 'run', return_value=Proc(json.dumps(ns))):
+            f = src.snapshot('')
+        self.assertEqual((f['title'], f['artist'], f['approx']), ('Swah!', 'Seedhe Maut & Badshah', True))
+        self.assertLess(f['pos'], 0.5)
+
+    def test_narrow_screen(self):
+        app = P.App(P.DEMO, None, None)
+        for k in range(40):
+            app.clock.pos = 25 + k / 15
+            app.frame(48, 30, k / 15)
+        self.assertLessEqual(len([i for i in app.lay if i != app.act]), 3)
+
+
 class Hinglish(unittest.TestCase):
     def test_samples(self):
         for dv, want in [('हम भी बैठे खेले-खिलाए', 'ham bhi baithe khele-khilaaye'),

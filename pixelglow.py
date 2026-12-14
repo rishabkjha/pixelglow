@@ -784,7 +784,131 @@ return out"""
             subprocess.run(['osascript', '-e', f'tell application "{self.cur}" to {verb}'], capture_output=True, timeout=3)
 
 
+TERMUX = bool(os.environ.get('TERMUX_VERSION')) or 'com.termux' in os.environ.get('PREFIX', '')
+MUSIC_APPS = ('com.spotify.music', 'com.google.android.apps.youtube.music', 'com.google.android.youtube',
+              'app.revanced.android.apps.youtube.music', 'com.amazon.mp3', 'com.apple.android.music',
+              'com.jio.media.jiobeats', 'com.gaana', 'com.wynk.music', 'deezer.android.app', 'com.aspiro.tidal',
+              'com.soundcloud.android', 'org.schabi.newpipe', 'com.maxrave.simpmusic', 'it.vfsfitvnm.vimusic')
+
+
+class AndroidSource:
+    """Android, in Termux. Exact: the system's media sessions (`dumpsys media_session`), which need
+    shell rights through Shizuku's `rish`, root, or Termux's own wireless-debugging ADB connection.
+    Basic: the media notification via Termux:API (title and artist; timing estimated)."""
+    STATE = re.compile(r'state=PlaybackState \{state=(\d+), position=(-?\d+),.*?speed=([\d.]+), updated=(\d+)')
+
+    def __init__(self):
+        self.run, self.cur, self.mode = None, None, None
+        tries = [(['rish', '-c'], 'rish'), (['su', '-c'], 'su')]
+        for pre, tool in tries:
+            if shutil.which(tool) and self._ok(pre + ['dumpsys media_session']):
+                self.run, self.mode = pre, 'shell'
+                break
+        if not self.run and shutil.which('adb'):
+            r = subprocess.run(['adb', 'get-state'], capture_output=True, text=True, timeout=5)
+            if r.stdout.strip() == 'device':
+                self.run, self.mode = ['adb', 'shell'], 'shell'
+        if not self.run:
+            if not shutil.which('termux-notification-list'):
+                raise RuntimeError('on Android, follow mode needs Termux:API (pkg install termux-api, plus the '
+                                   'Termux:API app with Notification access), or Shizuku\'s rish for exact timing')
+            self.mode = 'notify'
+            self.last, self.last_at, self.track_at = None, 0.0, 0.0
+
+    def _ok(self, cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            return r.returncode == 0 and 'Sessions Stack' in r.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    @staticmethod
+    def parse_sessions(text):
+        """dumpsys media_session -> [{package, state, pos (s), speed, updated (ms), title, artist, album}]"""
+        out, cur = [], None
+        for line in text.splitlines():
+            m = re.match(r'^\s+package=(\S+)', line)
+            if m:
+                cur = {'package': m[1], 'state': 0, 'title': '', 'artist': '', 'album': ''}
+                out.append(cur)
+                continue
+            if cur is None:
+                continue
+            m = AndroidSource.STATE.search(line)
+            if m:
+                cur.update(state=int(m[1]), pos=int(m[2]) / 1000, speed=float(m[3]), updated=int(m[4]))
+            m = re.search(r'metadata:.*?description=(.*)$', line)
+            if m and m[1].strip() not in ('null', ''):
+                parts = m[1].split(', ')
+                cur['title'] = parts[0]
+                cur['artist'] = parts[1] if len(parts) > 1 and parts[1] != 'null' else ''
+                cur['album'] = ', '.join(parts[2:]) if len(parts) > 2 and parts[2] != 'null' else ''
+        return out
+
+    @staticmethod
+    def boot_ms():
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME) * 1000  # the clock 'updated' is measured on
+        except (AttributeError, OSError):
+            with open('/proc/uptime') as f:
+                return float(f.read().split()[0]) * 1000
+
+    def snapshot(self, want):
+        if self.mode == 'notify':
+            return self._notify(want)
+        r = subprocess.run(self.run + ['dumpsys media_session'], capture_output=True, text=True, timeout=4)
+        ss = [x for x in self.parse_sessions(r.stdout) if x['title'] and (not want or want in x['package'])]
+        if not ss:
+            return None
+        music = lambda x: 0 if x['package'] in MUSIC_APPS else 1
+        pick = (next((x for x in ss if x['package'] == self.cur and x['state'] == 3), None)
+                or min((x for x in ss if x['state'] == 3), key=music, default=None)
+                or next((x for x in ss if x['package'] == self.cur), None) or min(ss, key=music))
+        self.cur = pick['package']
+        on = pick['state'] == 3
+        pos = pick.get('pos', 0.0)
+        if on and pick.get('updated'):
+            pos += (self.boot_ms() - pick['updated']) / 1000 * pick.get('speed', 1.0)
+        return dict(playing=on, pos=pos, length=0.0, title=pick['title'], artist=pick['artist'],
+                    album=pick['album'], art='', name=pick['package'].split('.')[-1])
+
+    def _notify(self, want):
+        now = time.monotonic()
+        if now - self.last_at < 1.0:  # termux-notification-list is slow: ask once a second
+            f = self.last
+        else:
+            self.last_at = now
+            r = subprocess.run(['termux-notification-list'], capture_output=True, text=True, timeout=6)
+            try:
+                ns = json.loads(r.stdout or '[]')
+            except ValueError:
+                ns = []
+            ns = [n for n in ns if n.get('packageName') in MUSIC_APPS or (want and want in n.get('packageName', ''))]
+            ns = [n for n in ns if n.get('title') and (not want or want in n.get('packageName', ''))]
+            f = None
+            if ns:
+                n = ns[0]
+                key = (n.get('title'), n.get('content', ''))
+                if not self.last or (self.last['title'], self.last['artist']) != key:
+                    self.track_at = now  # a new song: assume it just started
+                f = dict(playing=True, title=key[0], artist=key[1], album='', art='',
+                         name=n['packageName'].split('.')[-1], length=0.0)
+            self.last = f
+        if not f:
+            return None
+        return dict(f, pos=now - self.track_at, approx=True)
+
+    def control(self, cmd, *a):
+        if self.mode != 'shell':
+            return
+        key = {'play': 'play', 'pause': 'pause', 'next': 'next', 'previous': 'previous'}.get(cmd)
+        if key:
+            subprocess.run(self.run + [f'cmd media_session dispatch {key}'], capture_output=True, timeout=4)
+
+
 def media_source():
+    if TERMUX:
+        return AndroidSource()
     if os.name == 'nt':
         return WindowsSource()
     if sys.platform == 'darwin':
@@ -801,7 +925,7 @@ class Follow:
         self.src = source or media_source()
         self.pos, self.t0, self.playing, self.length = 0.0, time.monotonic(), False, 0.0
         self.track, self.name, self.alive, self.cmd, self.proc = None, '', False, 'follow', None
-        self.art = ''
+        self.art, self.approx = '', False
         self.stop = False
         self.todo = queue.Queue()  # play / pause / seek requests, run on the follow thread
         threading.Thread(target=self._loop, daemon=True).start()
@@ -834,6 +958,7 @@ class Follow:
                 elif abs(off) > 0.04:  # small drift: ease it in instead of jumping
                     self.pos, self.t0 = self.now() + off * 0.5, time.monotonic()
                 self.playing, self.name, self.art = playing, f.get('name', ''), f.get('art') or ''
+                self.approx = bool(f.get('approx'))
                 ln = f.get('length') or 0.0
                 self.length = ln if 0 < ln < 6 * 3600 else 0.0  # browsers report a huge number while loading
                 self.track = track
@@ -964,7 +1089,8 @@ def script_font(ch, size):
                 path = next((f for f in (os.path.expandvars(r'%WINDIR%\Fonts\segoeuib.ttf'),
                                          os.path.expandvars(r'%WINDIR%\Fonts\arialbd.ttf'),
                                          '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
-                                         '/Library/Fonts/Arial Bold.ttf') if os.path.exists(f)), '')
+                                         '/Library/Fonts/Arial Bold.ttf', '/system/fonts/Roboto-Bold.ttf',
+                                         '/system/fonts/Roboto-Regular.ttf') if os.path.exists(f)), '')
             eng = ImageFont.Layout.RAQM if features.check('raqm') else ImageFont.Layout.BASIC
             _fonts[key] = ImageFont.truetype(path, size, layout_engine=eng)
         except Exception:
@@ -1011,6 +1137,8 @@ def mini_shape(text, width):
     for font in (FONT,):  # FONT_L (1.2x larger) is available but not used
         rows = pixel_rows(text, width * 2, font)
         if rows is not None and len(rows) <= 3:
+            if TERMUX:  # Termux's font has no sextant characters: half blocks, one row taller
+                return [cells for px, owner in rows for cells in half_blocks(px[:6], owner)]
             return [cells for px, owner in rows for cells in sextant_blocks(px[:6], owner)]
     rows = raster_rows(text, width, MINI_PX)
     if rows is None or len(rows) > 3:
@@ -1042,9 +1170,9 @@ def big_shape_pop(text, width, pop, half=0):
     """The current line: drawn with a real bold font turned into block pixels (the pixel font if
     Pillow is missing). The word being sung, `pop`, lifts a pixel for a moment."""
     rows = None
-    for size in (BIG_PX, 11, 9):  # as big as fits on two rows
+    for size, most in ((BIG_PX, 2), (11, 2), (9, 2), (9, 3)):  # as big as fits on two rows (three on phones)
         rows = raster_rows(text, width, size)
-        if rows and len(rows) <= 2:
+        if rows and len(rows) <= most:
             break
         rows = None
     if rows:
@@ -1064,7 +1192,7 @@ def big_shape_pop(text, width, pop, half=0):
             out += half_blocks(px, owner)
         return out
     a = pixel_rows(text, width, FONT)
-    if a is None or len(a) > 3:
+    if a is None or len(a) > 4:
         return None
     b = pixel_rows(text, width, FONT_T)
     out = []
@@ -1351,10 +1479,10 @@ class App:
             self.mark()
         elif k in (b'd', b'D') and self.sync >= 0:
             self.finish_sync()
-        elif k in (b'+', b'='):
+        elif k in (b'+', b'=', b']'):
             self.off = round(self.off + 0.1, 2)
             self.say(f'Lyrics offset {self.off:+.1f}s (lines show earlier)')
-        elif k in (b'-', b'_'):
+        elif k in (b'-', b'_', b'['):
             self.off = round(self.off - 0.1, 2)
             self.say(f'Lyrics offset {self.off:+.1f}s')
         elif k in (b'c', b'C'):
@@ -1399,7 +1527,8 @@ class App:
             x, y = (W - w) // 2, mid - (h + 1) // 2
             lay[focus] = (x, y)
             rects.append((0, y - 2, W, y + h + 2))  # keep a clear band above and below the main line
-        near = [i for i in range(max(0, focus - 2), min(len(self.lines), focus + 4))
+        back, ahead = (1, 2) if W < 70 else (2, 3)  # narrow screens (phones): fewer floating lines
+        near = [i for i in range(max(0, focus - back), min(len(self.lines), focus + ahead + 1))
                 if i != focus and self.lines[i][1]]
         for i in sorted(near, key=lambda i: abs(i - focus) + (0.5 if i < focus else 0)):
             shp = self.shape(i, False, small_w)
@@ -1507,7 +1636,7 @@ class App:
 
         focus = self.sync if self.sync >= 0 else act
         glow = None  # (x0, y0, x1, y1, strength) around the current line
-        small_w = max(16, min(width, int(W * 0.42)))
+        small_w = max(16, min(width, int(W * (0.8 if W < 70 else 0.42))))  # phones: use more of the width
         lay = self.layout(focus, W, width, small_w, top, bottom)
         if self.anim_for is not self.lines:
             self.anim, self.anim_for, self.moves = {}, self.lines, {}
@@ -1634,6 +1763,8 @@ class App:
             right = f'offset {self.off:+.1f}s   ' + right
         if isinstance(self.clock, Follow) and self.clock.name:
             right = f'following {self.clock.name}   ' + right
+            if self.clock.approx:
+                right = 'approximate timing: [ ] to nudge   ' + right
         room = max(10, W - 2 * margin - len(right) - 4)
         key = (title, room)
         if getattr(self, 'title_key', None) != key:

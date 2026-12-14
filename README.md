@@ -54,6 +54,7 @@ Each installer adds pixelglow to the system's app search with its icon, plus a
 | Linux | `./install-linux.sh` | Activities / app search, `pixelglow --follow` |
 | Windows 11 (untested) | `powershell -ExecutionPolicy Bypass -File install-windows.ps1` | Start menu search; asks before installing the Python packages |
 | macOS (untested) | `sh install-macos.sh` | Spotlight and Launchpad (`~/Applications/pixelglow.app`) |
+| Android / Termux (untested) | `sh install-termux.sh` | the `pixelglow` command, and a Termux:Widget home-screen shortcut |
 
 ### The big lyric font
 
@@ -61,6 +62,37 @@ The current line is drawn with a real bold font (Noto Sans Bold via `fc-match` o
 rendered by Pillow and turned into block pixels. Without Pillow (`pip install pillow`,
 or `sudo apt install python3-pil`) or a font, it falls back to the built-in 3x5 pixel font,
 which works everywhere.
+
+### Android, in Termux (untested on a real phone)
+
+1. Install **Termux** and **Termux:API** from [F-Droid](https://f-droid.org) (not the Play
+   Store versions); **Termux:Widget** too if you want a home-screen shortcut.
+2. Give Termux:API notification access: Settings › Apps › Special access ›
+   Notification access › Termux:API.
+3. In Termux:
+
+   ```bash
+   pkg install git
+   git clone https://github.com/rishabkjha/pixelglow && cd pixelglow
+   sh install-termux.sh
+   pixelglow --follow
+   ```
+
+How it knows what's playing:
+
+- **Basic, works as above:** reads the media notification of Spotify, YouTube Music,
+  YouTube, Amazon Music, Apple Music, JioSaavn and others. Android doesn't share the
+  position this way, so timing is estimated from when the song started; it shows
+  "approximate timing", and `[` / `]` nudge the lyrics into place.
+- **Exact sync:** with shell rights, pixelglow reads Android's media sessions (title, artist,
+  play/pause and the exact position) and can play, pause and skip. Any one of these works:
+  [Shizuku](https://shizuku.rikka.app) started over Wireless debugging, with its `rish`
+  exported to Termux; root (`su`); or Termux connected to the phone's own wireless debugging
+  (`pkg install android-tools`, then `adb pair` and `adb connect` to `localhost`).
+
+Turn the phone sideways for bigger lyrics; in portrait the current line wraps to more rows
+and fewer lines float around it. The installer adds extra keys (`[ ] - + ↑ ← ↓ → space n p
+c q`) to Termux's key bar.
 
 ### Optional, everywhere
 
@@ -88,7 +120,7 @@ Options: `--lyrics-dir DIR` (your own `Artist - Title.lrc` files, default `~/Mus
 | space | pause / play |
 | ← / → | seek 5 s |
 | ↑ / ↓ | previous / next line |
-| + / - | shift lyrics earlier / later |
+| + / - or ] / [ | shift lyrics earlier / later |
 | s | re-time the lyrics by tapping |
 | c | cycle colours (album colours, then built-in themes) |
 | n / p | next / previous track (follow mode) |

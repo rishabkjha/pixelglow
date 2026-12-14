@@ -175,49 +175,219 @@ def lrclib(path, params):
 
 
 def web_lyrics(title, artist, album, length):
-    """Ask LRCLIB. Returns (lrc text, note) or None. Raises on network trouble."""
-    dur = int(round(length)) if length else None
-    hit = lrclib('get', {'track_name': title, 'artist_name': artist, 'album_name': album, 'duration': dur})
-    if not hit or not (hit.get('syncedLyrics') or hit.get('plainLyrics') or hit.get('instrumental')):
-        found = []
-        for t in dict.fromkeys([title, clean_title(title)]):
-            found = lrclib('search', {'track_name': t, 'artist_name': artist}) or []
-            if found:
-                break
-        if not found:
-            return None
-        def score(h):
-            off = abs((h.get('duration') or 0) - (length or 0)) if length else 0
-            return (not h.get('syncedLyrics'), off > 4, off)
-        hit = sorted(found, key=score)[0]
+    """Ask LRCLIB for the version whose length matches the song (the same song is often
+    listed as an album cut and a longer video cut, whose timings differ by many seconds).
+    Returns (lrc text, note, matched duration) or None. Raises on network trouble."""
+    dur = float(length) if length else None
+    cands = []
+    if dur:
+        try:
+            hit = lrclib('get', {'track_name': title, 'artist_name': artist, 'album_name': album,
+                                 'duration': int(round(dur))})
+        except urllib.error.HTTPError:
+            hit = None
+        if hit:
+            cands.append(hit)
+    for t in dict.fromkeys([title, clean_title(title)]):
+        found = lrclib('search', {'track_name': t, 'artist_name': artist}) or []
+        cands += found
+        if found:
+            break
+    cands = [h for h in cands if h.get('syncedLyrics') or h.get('plainLyrics') or h.get('instrumental')]
+    if not cands:
+        return None
+    lens = [round(h['duration']) for h in cands if h.get('duration') and h.get('syncedLyrics')]
+    common = float(max(set(lens), key=lambda n: sum(abs(m - n) <= 2 for m in lens))) if lens else None
+
+    def off(h):
+        return abs((h.get('duration') or 0) - dur) if dur else 0
+
+    # no length from the player, or one no version has (browsers sometimes report the previous
+    # song's): the length most versions share is usually the album cut
+    guessed = not dur or min(off(h) for h in cands) > 8
+    if guessed:
+        dur = common
+
+    hit = min(cands, key=lambda h: (off(h) > 3, not h.get('syncedLyrics'), off(h)))
     if hit.get('instrumental') and not hit.get('syncedLyrics'):
-        return '', 'instrumental'
+        return '', 'instrumental', hit.get('duration')
     text = hit.get('syncedLyrics') or hit.get('plainLyrics') or ''
-    return text, 'lrclib.net'
+    note = 'lrclib.net'
+    if dur and off(hit) > 3 and not guessed:
+        note += f' (no version of the same length; timing may be off by ~{off(hit):.0f}s)'
+    elif guessed and length:
+        note += ' (no version of the same length; using the usual one)'
+    return text, note, hit.get('duration')
+
+
+NETEASE = 'https://music.163.com/api'
+CREDIT = re.compile(r'^\[[^\]]*\]\s*(作词|作曲|编曲|制作人|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|'
+                    r'lyricist|composer|producer|arranger|mixing|mastering|written by|produced by)\b.*[:：]', re.I)
+
+
+def netease(path, params):
+    url = f'{NETEASE}/{path}?' + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)',
+                                               'Referer': 'https://music.163.com/'})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def netease_lyrics(title, artist, length):
+    """Second source (NetEase Cloud Music): has many songs LRCLIB lacks, live versions included.
+    Returns (lrc text, note, duration) or None."""
+    def norm(s):
+        return re.sub(r'[^\w]+', ' ', fold(s)).strip()
+    want_a = norm(artist.split(',')[0].split('&')[0]) if artist else ''
+    found = []
+    for t in dict.fromkeys([title, clean_title(title)]):
+        res = netease('search/get', {'s': f'{t} {artist}'.strip(), 'type': 1, 'limit': 15})
+        songs = (res.get('result') or {}).get('songs') or []
+        found = [s for s in songs
+                 if norm(s.get('name', '')).startswith(norm(clean_title(t)))
+                 and (not want_a or any(want_a in norm(a.get('name', '')) or norm(a.get('name', '')) in want_a
+                                        for a in s.get('artists') or []))]
+        if found:
+            break
+    if not found:
+        return None
+    if length:
+        found.sort(key=lambda s: abs((s.get('duration') or 0) / 1000 - length))
+    for s in found[:4]:
+        lrc = ((netease('song/lyric', {'id': s['id'], 'lv': 1}) or {}).get('lrc') or {}).get('lyric') or ''
+        lines = [l for l in lrc.splitlines() if not CREDIT.match(l)]
+        if sum(bool(re.match(r'^\[\d+:\d+', l)) for l in lines) >= 4:
+            d = (s.get('duration') or 0) / 1000
+            note = 'NetEase Music'
+            if length and abs(d - length) > 3:
+                note += f' (closest version is {abs(d - length):.0f}s different; timing may be off)'
+            return '\n'.join(lines), note, d
+    return None
+
+
+def cache_ok(text, length):
+    """A cached file is only trusted if it was saved for a song of this length."""
+    m = re.search(r'^\[length:([\d.]+)\]', text, re.M)
+    if not length:
+        return True
+    return bool(m) and abs(float(m[1]) - length) <= 3
 
 
 def find_lyrics(title, artist, album, length, dirs, web=True):
-    """Local folders and cache first, then the web. Returns (text, source) or (None, reason)."""
-    got = local_lyrics(dirs + [CACHE], title, artist)
+    """Your folders, then the cache, then the web. Returns (text, source) or (None, reason)."""
+    got = local_lyrics(dirs, title, artist)
     if got:
         return got[0], 'saved file ' + got[1]
+    got = local_lyrics([CACHE], title, artist)
+    if got and cache_ok(got[0], length):
+        return got[0], 'cache'
     if not web:
         return None, 'no local .lrc file'
+    errors = []
     try:
         got = web_lyrics(title, artist, album, length)
     except Exception as e:  # offline, timeout, blocked
-        return None, f'could not reach lrclib.net ({type(e).__name__})'
+        got = None
+        errors.append(f'lrclib.net unreachable ({type(e).__name__})')
+    # ask the second source when LRCLIB has nothing, only untimed words, or no version of this length
+    if not got or (got[0] and not re.search(r'^\[\d+:\d+', got[0], re.M)) or 'same length' in got[1]:
+        try:
+            alt = netease_lyrics(title, artist, length)
+        except Exception as e:
+            alt = None
+            errors.append(f'NetEase unreachable ({type(e).__name__})')
+        if alt and (not got or 'timing may be off' not in alt[1] or not got[0]):
+            got = alt
     if not got:
-        return None, 'not found on lrclib.net'
-    text, src = got
+        return None, '; '.join(errors) or 'not found on lrclib.net or NetEase'
+    text, src, d = got
     if text:
         try:
             os.makedirs(CACHE, exist_ok=True)
             with open(os.path.join(CACHE, safe_name(f'{artist} - {title}') + '.lrc'), 'w', encoding='utf-8') as f:
-                f.write(f'[ti:{title}]\n[ar:{artist}]\n' + text)
+                f.write(f'[ti:{title}]\n[ar:{artist}]\n' + (f'[length:{length or d}]\n' if (length or d) else '') + text)
         except OSError:
             pass
     return text, src
+
+
+# ---------- album colours ----------
+def art_pixels(src):
+    """A 32x32 RGB sample of the cover art: a file:// or http(s) URL, an image, or an audio file."""
+    if not src:
+        return None
+    data, path = None, src
+    try:
+        if src.startswith('file://'):
+            path = urllib.parse.unquote(src[7:])
+        elif src.startswith(('http://', 'https://')):
+            req = urllib.request.Request(src, headers={'User-Agent': 'lyricglow/1.2'})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data, path = r.read(), None
+    except Exception:
+        return None
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data) if data else path).convert('RGB').resize((32, 32))
+        return list(im.getdata())
+    except Exception:
+        pass
+    if shutil.which('ffmpeg'):
+        try:
+            r = subprocess.run(['ffmpeg', '-v', 'quiet', '-i', path or 'pipe:0', '-frames:v', '1', '-vf', 'scale=32:32',
+                                '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+                               input=data, capture_output=True, timeout=10)
+            b = r.stdout
+            return [tuple(b[i:i + 3]) for i in range(0, len(b) - 2, 3)] or None
+        except Exception:
+            return None
+    return None
+
+
+def album_palette(px):
+    """Turn cover pixels into (base colour, four blob colours) for the backdrop."""
+    import colorsys
+    if not px or len(px) < 16:
+        return None
+    rnd = random.Random(1)
+    cents = [tuple(map(float, c)) for c in rnd.sample(px, 6)]
+    groups = []
+    for _ in range(10):
+        groups = [[] for _ in cents]
+        for p in px:
+            k = min(range(len(cents)), key=lambda j: sum((p[n] - cents[j][n]) ** 2 for n in range(3)))
+            groups[k].append(p)
+        cents = [tuple(sum(p[n] for p in g) / len(g) for n in range(3)) if g else c for g, c in zip(groups, cents)]
+    clusters = [(len(g), c) for g, c in zip(groups, cents) if g]
+
+    def hsv(c):
+        return colorsys.rgb_to_hsv(*(v / 255 for v in c))
+
+    def weight(kc):
+        h, s, v = hsv(kc[1])
+        return kc[0] * (0.2 + s) * (0.25 + min(v, 0.8))
+
+    def glow(c):
+        h, s, v = hsv(c)
+        r, g, b = colorsys.hsv_to_rgb(h, min(1.0, s * 1.3 + 0.08), max(v, 0.78))
+        return (r * 255, g * 255, b * 255)
+
+    # pick strong colours that also differ from each other, so the glows are not all one shade
+    left = sorted(clusters, key=weight, reverse=True)
+    chosen = [left.pop(0)]
+    while left and len(chosen) < 4:
+        def spread(kc):
+            return min(sum((kc[1][n] - c[1][n]) ** 2 for n in range(3)) ** 0.5 for c in chosen) / 255
+        best = max(left, key=lambda kc: weight(kc) * (0.15 + spread(kc)))
+        left.remove(best)
+        chosen.append(best)
+    blobs = [glow(c) for _, c in chosen]
+    while len(blobs) < 4:
+        blobs.append(blobs[len(blobs) % max(1, len(blobs))])
+    h, s, v = hsv(max(clusters, key=lambda kc: kc[0])[1])
+    r, g, b = colorsys.hsv_to_rgb(h, min(1.0, s * 1.1), 0.22)
+    return (r * 255, g * 255, b * 255), blobs
 
 
 # ---------- audio ----------
@@ -289,12 +459,14 @@ class Clock:
 
 class Follow:
     """Follows another player (browser, Apple Music web player, Rhythmbox...) through playerctl."""
-    FMT = '{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}\t{{xesam:artist}}\t{{xesam:album}}\t{{playerName}}'
+    FMT = ('{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}\t{{xesam:artist}}\t{{xesam:album}}'
+           '\t{{playerName}}\t{{mpris:artUrl}}')
 
     def __init__(self, player):
         self.base = ['playerctl'] + (['-p', player] if player else [])
         self.pos, self.t0, self.playing, self.length = 0.0, time.monotonic(), False, 0.0
         self.track, self.name, self.alive, self.cmd, self.proc = None, '', False, 'follow', None
+        self.art = ''
         self.stop = False
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -306,14 +478,14 @@ class Follow:
             try:
                 r = subprocess.run(self.base + ['metadata', '--format', self.FMT],
                                    capture_output=True, text=True, timeout=2)
-                f = (r.stdout.rstrip('\n').split('\t') + [''] * 7)[:7] if r.returncode == 0 else None
+                f = (r.stdout.rstrip('\n').split('\t') + [''] * 8)[:8] if r.returncode == 0 else None
             except Exception:
                 f = None
             if not f or not f[3]:
                 self.alive, self.playing = False, False
             else:
                 self.alive = True
-                st, pos, ln, title, artist, album, name = f
+                st, pos, ln, title, artist, album, name, self.art = f
                 try:
                     pos = int(float(pos)) / 1e6
                 except ValueError:
@@ -326,6 +498,8 @@ class Follow:
                 try:
                     self.length = int(float(ln)) / 1e6
                 except ValueError:
+                    self.length = 0.0
+                if not 0 < self.length < 6 * 3600:  # browsers report a huge number while still loading
                     self.length = 0.0
                 self.track = track
             time.sleep(0.4)
@@ -407,13 +581,54 @@ def big_width(w):
     return 2 if w == ' ' else sum(len(FONT[c][0]) + 1 for c in w) - 1
 
 
+def sextant(b):
+    """The 2x3-pixel block character for six bits (bit 0 top-left ... bit 5 bottom-right)."""
+    if b in (0, 63, 21, 42):
+        return {0: ' ', 63: '█', 21: '▌', 42: '▐'}[b]
+    return chr(0x1FB00 + b - 1 - (b > 21) - (b > 42))
+
+
+def mini_shape(text, width):
+    """Small pixel letters (same font, 2x3 pixels per cell): two terminal rows per text row."""
+    rows = pixel_rows(text, width * 2)
+    if rows is None or len(rows) > 3:
+        return None
+    out = []
+    for px, owner in rows:
+        if len(owner) % 2:
+            for row in px:
+                row.append(False)
+            owner.append(-1)
+        for y in (0, 3):
+            cells = []
+            for x in range(0, len(owner), 2):
+                b = sum(1 << (dy * 2 + dx) for dy in range(3) for dx in range(2) if px[y + dy][x + dx])
+                cells.append((sextant(b), owner[x] if owner[x] >= 0 else owner[x + 1]))
+            out.append(cells)
+    return out
+
+
 def big_shape(text, width):
     """Large half-block letters, three terminal rows per text row; None if it can't fit."""
+    rows = pixel_rows(text, width)
+    if rows is None or len(rows) > 3:
+        return None
+    out = []
+    for n, (px, owner) in enumerate(rows):
+        if n:
+            out.append([])
+        for y in (0, 2, 4):
+            out.append([(' ▀▄█'[px[y][x] + 2 * px[y + 1][x]], owner[x]) for x in range(len(owner))])
+    return out
+
+
+def pixel_rows(text, width):
+    """Lay text out in the 3x5 pixel font: per wrapped row, (pixel rows, word index per column)."""
     ws = fold(text).split()
     if not ws or any(c not in FONT for w in ws for c in w):
         return None
     rows = wrap_words(ws, width, big_width)
-    if rows is None or len(rows) > 3:
+    if rows is None:
         return None
     out = []
     for n, r in enumerate(rows):
@@ -434,15 +649,16 @@ def big_shape(text, width):
                     px[y] += [c == '#' for c in g[y]]
                 px[5] += [False] * len(g[0])
                 owner += [i] * len(g[0])
-        if n:
-            out.append([])
-        for y in (0, 2, 4):
-            out.append([(' ▀▄█'[px[y][x] + 2 * px[y + 1][x]], owner[x]) for x in range(len(owner))])
+        out.append((px, owner))
     return out
 
 
 def mix(a, b, k):
     return (int(a[0] + (b[0] - a[0]) * k), int(a[1] + (b[1] - a[1]) * k), int(a[2] + (b[2] - a[2]) * k))
+
+
+def mixf(a, b, k):
+    return tuple(a[n] + (b[n] - a[n]) * k for n in range(3))
 
 
 def c256(c):
@@ -470,7 +686,14 @@ class App:
             base = os.path.splitext(os.path.basename(audio or src or 'Untitled'))[0]
             parts = base.split(' - ', 1)
             self.meta['ar'], self.meta['ti'] = (parts[0], parts[1]) if len(parts) == 2 else (self.meta.get('ar', ''), base)
-        self.theme = sum(map(ord, self.meta.get('ti', ''))) % len(THEMES)
+        self.theme = -1  # -1 = colours from the album art (falls back to a theme until it loads)
+        self.fallback = sum(map(ord, self.meta.get('ti', ''))) % len(THEMES)
+        self.album_pal, self.art_seen = None, None
+        self.seen, self.seen_at, self.looked_len = None, 0.0, -1
+        self.anim, self.anim_for, self.lay_key, self.lay = {}, None, None, {}
+        if audio:
+            self.load_art(audio)
+        self.pal = self.target_pal()
         self.off, self.scroll, self.act = 0.0, None, -1
         self.sync = -1
         self.msg, self.msg_until = '', 0.0
@@ -491,6 +714,26 @@ class App:
     def say(self, m, secs=3.5):
         self.msg, self.msg_until = m, time.monotonic() + secs
 
+    # ----- colours -----
+    def load_art(self, src):
+        def work():
+            pal = album_palette(art_pixels(src))
+            if self.art_seen == src or not isinstance(self.clock, Follow):
+                self.album_pal = pal
+        self.art_seen = src
+        threading.Thread(target=work, daemon=True).start()
+
+    def target_pal(self):
+        if self.theme < 0 and self.album_pal:
+            return self.album_pal
+        _, b, p = THEMES[self.theme if self.theme >= 0 else self.fallback]
+        return b, p
+
+    def theme_name(self):
+        if self.theme < 0:
+            return 'album colours' if self.album_pal else THEMES[self.fallback][0]
+        return THEMES[self.theme][0]
+
     def length(self):
         if isinstance(self.clock, Follow):
             return self.clock.length or 3600.0
@@ -505,7 +748,8 @@ class App:
     def lookup(self, title, artist, album, length):
         self.lines, self.cache, self.scroll, self.act, self.sync = [], {}, None, -1, -1
         self.meta = {'ti': title, 'ar': artist}
-        self.theme = sum(map(ord, title)) % len(THEMES)
+        self.looked_len = length or 0
+        self.fallback = sum(map(ord, title)) % len(THEMES)
         self.empty = 'Looking for lyrics…'
         key = (title, artist)
 
@@ -535,8 +779,17 @@ class App:
                     self.meta = {'ti': 'Waiting for music', 'ar': ''}
                     self.empty = 'Start a song in your browser or music app'
             elif c.track and c.track[:2] != self.track:
-                self.track = c.track[:2]
-                self.lookup(c.track[0], c.track[1], c.track[2], c.length)
+                # wait (briefly) for the player to report the song's length: it picks the right lyrics version
+                now = time.monotonic()
+                if self.seen != c.track[:2]:
+                    self.seen, self.seen_at = c.track[:2], now
+                if c.length > 0 or now - self.seen_at > 3:
+                    self.track = c.track[:2]
+                    self.lookup(c.track[0], c.track[1], c.track[2], c.length)
+            elif c.track and self.looked_len == 0 and c.length > 0:
+                self.lookup(c.track[0], c.track[1], c.track[2], c.length)  # length arrived late: pick again
+            if c.alive and c.art and c.art != self.art_seen:
+                self.load_art(c.art)
         if self.pending:
             key, (text, src) = self.pending
             self.pending = None
@@ -624,8 +877,9 @@ class App:
             self.off = round(self.off - 0.1, 2)
             self.say(f'Lyrics offset {self.off:+.1f}s')
         elif k in (b'c', b'C'):
-            self.theme = (self.theme + 1) % len(THEMES)
-            self.say(f'Colours: {THEMES[self.theme][0]}')
+            seq = [-1] + list(range(len(THEMES)))
+            self.theme = seq[(seq.index(self.theme) + 1) % len(seq)]
+            self.say(f'Colours: {self.theme_name()}')
         elif k in (b's', b'S') and self.sync < 0:
             self.start_sync()
         elif k in (b'n', b'N', b'p', b'P') and isinstance(c, Follow):
@@ -639,12 +893,51 @@ class App:
             if not w:
                 s = [[('●', 0), (' ', -1), (' ', -1), ('●', 1), (' ', -1), (' ', -1), ('●', 2)]]
             else:
-                s = (big_shape(w, width) if active else None) or small_shape(w, width)
+                s = (big_shape(w, width) if active else mini_shape(w, width)) or small_shape(w, width)
             self.cache[key] = s
         return self.cache[key]
 
+    def layout(self, focus, W, width, small_w, top, bottom):
+        """Where each nearby line sits: the current one centred, its neighbours scattered
+        around it at random (but repeatable) spots that do not overlap."""
+        key = (focus, W, bottom, id(self.lines), len(self.lines))
+        if key == self.lay_key:
+            return self.lay
+        mid = top + (bottom - top) // 2
+        lay, rects = {}, []
+        if 0 <= focus < len(self.lines):
+            shp = self.shape(focus, True, width)
+            h, w = len(shp), max((len(r) for r in shp), default=0)
+            x, y = (W - w) // 2, mid - h // 2
+            lay[focus] = (x, y)
+            rects.append((x - 4, y - 1, x + w + 4, y + h + 1))
+        near = [i for i in range(max(0, focus - 3), min(len(self.lines), focus + 5))
+                if i != focus and self.lines[i][1]]
+        for i in sorted(near, key=lambda i: abs(i - focus) + (0.5 if i < focus else 0)):
+            shp = self.shape(i, False, small_w)
+            h, w = len(shp), max((len(r) for r in shp), default=0)
+            rnd = random.Random(i * 7919 + W * 31 + bottom)
+            for _ in range(80):
+                below = (i > focus) == (rnd.random() < 0.8)  # coming lines mostly below, past ones above
+                y0, y1 = (mid + 1, bottom - h) if below else (top, mid - h)
+                if y1 < y0:
+                    y0, y1 = top, bottom - h
+                if y1 < y0 or W - w - 3 < 2:
+                    break
+                x, y = rnd.randint(2, W - w - 3), rnd.randint(y0, y1)
+                r = (x - 3, y - 1, x + w + 3, y + h + 1)
+                if all(r[2] <= q[0] or r[0] >= q[2] or r[3] <= q[1] or r[1] >= q[3] for q in rects):
+                    lay[i] = (x, y)
+                    rects.append(r)
+                    break
+        self.lay_key, self.lay = key, lay
+        return lay
+
     def bg_grid(self, W, H, t, BW, BH):
-        _, base, pal = THEMES[self.theme]
+        tb, tp = self.target_pal()  # glide toward the new colours over a second or two
+        k = 0.06
+        self.pal = (mixf(self.pal[0], tb, k), [mixf(a, b, k) for a, b in zip(self.pal[1], tp)])
+        base, pal = self.pal
         cols, rows = (W + BW - 1) // BW, (H + BH - 1) // BH
         aspect = W / max(1, 2 * H)
         blobs = []
@@ -703,17 +996,22 @@ class App:
         if act != self.act:
             self.act = act
 
-        # vertical layout
-        ys, y = [], 0
-        for i in range(len(self.lines)):
-            ys.append(y)
-            y += len(self.shape(i, i == act, width)) + 1
-        target = (ys[max(act, 0)] if ys else 0) - int(area * 0.3)
-        if self.scroll is None:
-            self.scroll = float(target)
-        self.scroll += (target - self.scroll) * 0.22
-        if abs(target - self.scroll) < 0.4:
-            self.scroll = float(target)
+        focus = self.sync if self.sync >= 0 else act
+        glow = None  # (x0, y0, x1, y1, strength) around the current line
+        small_w = max(16, min(width, int(W * 0.42)))
+        lay = self.layout(focus, W, width, small_w, top, bottom)
+        if self.anim_for is not self.lines:
+            self.anim, self.anim_for = {}, self.lines
+        for i, (tx, ty) in lay.items():  # glide toward the new spots, fade in
+            p = self.anim.setdefault(i, [float(tx), float(ty), 0.0])
+            p[0] += (tx - p[0]) * 0.2
+            p[1] += (ty - p[1]) * 0.2
+            p[2] += (1 - p[2]) * 0.18
+        for i in list(self.anim):  # lines no longer near the current one fade out
+            if i not in lay:
+                self.anim[i][2] *= 0.8
+                if self.anim[i][2] < 0.03:
+                    del self.anim[i]
 
         # word progress on the current line
         lit_at = None
@@ -730,38 +1028,50 @@ class App:
                 p = (lt - t0) / max(stop - t0, 0.1)
                 lit_at = [p > k / 3 + 0.05 for k in range(3)]
 
-        for i, (t0, w) in enumerate(self.lines):
-            shp = self.shape(i, i == act, width)
-            row0 = top + ys[i] - int(round(self.scroll))
-            if row0 + len(shp) < top or row0 > bottom:
+        for i in sorted(self.anim, key=lambda i: i == focus):  # the current line is drawn last, on top
+            if i >= len(self.lines):
                 continue
-            d = i - act
-            base_a = max(0.13, 0.46 - 0.08 * min(abs(d), 4)) * (0.85 if d < 0 else 1)
-            if not math.isfinite(t0):
-                base_a = 0.6 if i == self.sync else 0.14
+            t0, w = self.lines[i]
+            px, py, vis = self.anim[i]
+            shp = self.shape(i, i == focus, width if i == focus else small_w)
+            X, Y = int(round(px)), int(round(py))
+            d = i - focus
+            if self.sync >= 0:
+                base_a = 0.9 if i == self.sync else (0.3 if math.isfinite(t0) else 0.18)
+            elif i == focus:
+                base_a = 0.42
+            else:  # the next line a little brighter, older lines dimmer
+                base_a = (0.5 if d == 1 else max(0.16, 0.4 - 0.07 * abs(d))) * (0.75 if d < 0 else 1)
+            pts = []
             for r, cells_row in enumerate(shp):
-                yy = row0 + r
+                yy = Y + r
                 if not top <= yy < bottom:
                     continue
-                for x in range(margin - 2, margin + len(cells_row) + 2):  # keep specks off the words
-                    if 0 <= x < W and cells[yy][x] and cells[yy][x][1] < 0.3:
+                for x in range(X - 2, X + len(cells_row) + 2):  # keep specks off the words
+                    if 0 <= x < W and cells[yy][x] and 0 <= cells[yy][x][1] < 0.3:
                         cells[yy][x] = None
-                fade = min(1.0, (yy - top + 1) / 3, (bottom - yy) / 4)
+                fade = min(1.0, (yy - top + 1) / 2, (bottom - yy) / 2)
                 for x, (ch, wi) in enumerate(cells_row):
                     if ch == ' ':
-                        if cells[yy][margin + x] and cells[yy][margin + x][1] < 0.3:
-                            cells[yy][margin + x] = None
                         continue
-                    if i == act and lit_at is not None and wi >= 0:
+                    if i == act and self.sync < 0 and lit_at is not None and wi >= 0:
                         a = 1.0 if lit_at[wi] else 0.42
                         if not w and lit_at[wi]:
                             a = 0.75 + 0.25 * math.sin(wall * 3)
                     else:
                         a = base_a
-                    put(yy, margin + x, ch, a * fade)
+                    pts.append((yy, X + x, ch, a * vis * fade))
+            if i == focus and pts:
+                for yy, xx, ch, a in pts:  # drop shadow, one cell down and right
+                    if yy + 1 < bottom:
+                        put(yy + 1, xx + 1, ch, -0.6 * vis)
+                glow = (min(p[1] for p in pts), min(p[0] for p in pts),
+                        max(p[1] for p in pts), max(p[0] for p in pts), vis)
+            for yy, xx, ch, a in pts:
+                put(yy, xx, ch, a)
 
         if not self.lines and self.empty:
-            put(top + int(area * 0.3), margin, self.empty[:width], 0.8)
+            put(top + area // 2, max(margin, (W - len(self.empty)) // 2), self.empty[:width], 0.8)
 
         for yy in (0, H - 3, H - 1):  # no specks on the header, bar or key line
             cells[yy] = [None] * W
@@ -772,7 +1082,7 @@ class App:
         put(0, margin, title[:W - 2 * margin], 0.95)
         if artist:
             put(0, margin + len(title) + 2, ('·  ' + artist)[:max(0, W - 2 * margin - len(title) - 2)], 0.55)
-        right = THEMES[self.theme][0]
+        right = self.theme_name()
         if self.off:
             right = f'offset {self.off:+.1f}s   ' + right
         if isinstance(self.clock, Follow) and self.clock.name:
@@ -780,17 +1090,18 @@ class App:
         if W - margin - len(right) > margin + len(title) + len(artist) + 6:
             put(0, W - margin - len(right), right, 0.4)
 
-        # progress bar
+        # progress bar: short and centred
         tl, tr = fmt(t), '-' + fmt(end - t)
-        bw = max(4, W - 2 * margin - len(tl) - len(tr) - 4)
+        bw = max(8, min(32, W - 2 * margin - len(tl) - len(tr) - 4))
         k = 0 if not end else min(1.0, max(0.0, t / end))
         filled = int(k * bw)
         y = H - 3
-        put(y, margin, tl, 0.7)
-        put(y, margin + len(tl) + 2, '━' * filled, 0.9)
-        put(y, margin + len(tl) + 2 + filled, '●' if self.clock.playing else '‖', 1.0)
-        put(y, margin + len(tl) + 3 + filled, '─' * max(0, bw - filled - 1), 0.3)
-        put(y, W - margin - len(tr), tr, 0.7)
+        x0 = (W - (len(tl) + bw + len(tr) + 4)) // 2
+        put(y, x0, tl, 0.5)
+        put(y, x0 + len(tl) + 2, '─' * filled, 0.75)
+        put(y, x0 + len(tl) + 2 + filled, '•' if self.clock.playing else '‖', 0.95)
+        put(y, x0 + len(tl) + 3 + filled, '─' * max(0, bw - filled - 1), 0.22)
+        put(y, x0 + len(tl) + bw + 4, tr, 0.5)
 
         # bottom line: message, sync prompt or key help
         if self.sync >= 0:
@@ -805,9 +1116,34 @@ class App:
 
         # build the escape-coded frame
         out = ['\x1b[?2026h\x1b[H']
+        GX, GY = 12, 3  # how far the glow spreads around the current line (columns, rows)
+        if glow:
+            gcol = mix(max(self.pal[1], key=sum), WHITE, 0.3)
+            gk = 0.3 * glow[4] * (0.92 + 0.08 * math.sin(wall * 2.2))
         for yy in range(H):
             brow, crow = bgc[yy // BH], cells[yy]
             last = None
+            gdy = max(glow[1] - yy, 0, yy - glow[3]) / GY if glow else 9
+            if gdy < 1:  # this row is in the glow: colour each cell on its own
+                for x in range(W):
+                    d = math.hypot(max(glow[0] - x, 0, x - glow[2]) / GX, gdy)
+                    bg = brow[x // BW]
+                    if d < 1:
+                        bg = mix(bg, gcol, round(gk * (1 - d) ** 2 * 40) / 40)
+                    c = crow[x]
+                    if c is None:
+                        ch, fg = ' ', bg
+                    else:
+                        ch, a = c
+                        fg = mix(bg, WHITE, round(a * 20) / 20) if a >= 0 else mix(bg, (0, 0, 0), -a)
+                    if (bg, fg) != last:
+                        out.append(sgr(bg, fg))
+                        last = (bg, fg)
+                    out.append(ch)
+                out.append('\x1b[0m')
+                if yy < H - 1:
+                    out.append('\r\n')
+                continue
             for x0 in range(0, W, BW):
                 bg = brow[x0 // BW]
                 seg = crow[x0:x0 + BW]
@@ -823,7 +1159,7 @@ class App:
                         fg = bg
                     else:
                         ch, a = c
-                        fg = mix(bg, WHITE, round(a * 20) / 20)
+                        fg = mix(bg, WHITE, round(a * 20) / 20) if a >= 0 else mix(bg, (0, 0, 0), -a)
                         key = (bg, fg)
                     if key != last:
                         out.append(sgr(bg, fg))

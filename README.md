@@ -4,27 +4,56 @@ Synced lyrics in your terminal, drawn with text characters only: a big pixel-fon
 current line in the centre with a glow and shadow, the lines around it scattered in a
 smaller pixel font, over a slowly drifting backdrop coloured from the album art.
 
-It can follow whatever is playing in your browser or music app (Apple Music web
-player, Spotify web, YouTube Music, Rhythmbox…) through MPRIS, or play a local audio file
-itself.
+It follows whatever is playing: the Spotify app, YouTube, YouTube Music, Amazon Music
+or Apple Music in a browser, or their desktop apps, on Linux, Windows 11 and macOS. It can
+also play a local audio file itself. YouTube titles such as "Artist - Song (Official
+Video)" are cleaned up before the lyrics are looked up.
 
 ## Install
 
-Needs Python 3 (standard library only) and, depending on what you use:
+Needs Python 3.10+ (standard library only), plus a little per system.
+
+### Linux
 
 ```bash
 sudo apt install playerctl mpv ffmpeg
 ```
 
-- `playerctl`: follow mode
+`playerctl` reads what any player is playing (MPRIS); when several play at once, the
+Spotify app comes first, then browsers. `--player NAME` picks one (see `playerctl -l`).
+
+### Windows 11 (untested on real hardware)
+
+```powershell
+pip install winrt-runtime winrt-Windows.Media.Control winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Storage.Streams
+```
+
+Run it in Windows Terminal (`python pixelglow.py --follow`). It reads the system media
+controls, the same ones the volume flyout shows: the Spotify, Amazon Music and Apple Music
+apps, and YouTube / YouTube Music / Amazon Music tabs in Edge, Chrome or Firefox.
+`--player spotify` or `--player msedge` picks one.
+
+### macOS (untested on real hardware)
+
+Spotify and the Music app work as they are (macOS asks once to allow your terminal to
+control them). For players in a browser (YouTube, YouTube Music, Amazon Music):
+
+```bash
+brew install media-control
+```
+
+Use iTerm2, WezTerm, kitty or Ghostty for full colour; Terminal.app works with 256 colours.
+
+### Optional, everywhere
+
 - `mpv` (or `ffplay`): playing local audio files
-- `ffmpeg`: reading cover art colours (Pillow is used instead if installed)
+- `ffmpeg` or Pillow: album colours from the cover art
 
 ## Usage
 
 ```bash
 python3 pixelglow.py --follow                 # follow what is playing and fetch its lyrics
-python3 pixelglow.py --follow --player brave  # follow only one player (see: playerctl -l)
+python3 pixelglow.py --follow --player spotify # follow only one player
 python3 pixelglow.py song.mp3                 # play a song, lyrics from song.lrc or online
 python3 pixelglow.py song.mp3 song.lrc        # play a song with its timed lyrics
 python3 pixelglow.py song.mp3 words.txt       # untimed lyrics: tap to time them
@@ -59,6 +88,14 @@ Hindi lines in Devanagari are shown in English letters (Hinglish), the way lyric
 usually typed, so they can use the pixel font. Other scripts are drawn with a system
 font (needs Pillow) and turned into the same block pixels.
 
-Lyrics found online are cached in `~/.cache/pixelglow`.
+Lyrics found online are cached in `~/.cache/pixelglow` (`%LOCALAPPDATA%\pixelglow` on
+Windows, `~/Library/Caches/pixelglow` on macOS).
 
-Looks best in a truecolor terminal such as GNOME Terminal.
+## Tests
+
+```bash
+python3 test_pixelglow.py
+```
+
+They fake each system's player output, so the Windows and macOS code is checked on any machine.
+

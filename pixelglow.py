@@ -1068,7 +1068,8 @@ class App:
             if not w:
                 s = [[('●', 0), (' ', -1), (' ', -1), ('●', 1), (' ', -1), (' ', -1), ('●', 2)]]
             else:
-                s = (big_shape(w, width) if active else mini_shape(w, width)) or small_shape(w, width)
+                s = big_shape(w, width) if active else self.one_row(w, width)
+                s = s or small_shape(w, width)
             self.cache[key] = s
         return self.cache[key]
 
@@ -1085,8 +1086,8 @@ class App:
             h, w = len(shp), max((len(r) for r in shp), default=0)
             x, y = (W - w) // 2, mid - h // 2
             lay[focus] = (x, y)
-            rects.append((x - 4, y - 1, x + w + 4, y + h + 1))
-        near = [i for i in range(max(0, focus - 3), min(len(self.lines), focus + 5))
+            rects.append((0, y - 2, W, y + h + 2))  # keep a clear band above and below the main line
+        near = [i for i in range(max(0, focus - 2), min(len(self.lines), focus + 4))
                 if i != focus and self.lines[i][1]]
         for i in sorted(near, key=lambda i: abs(i - focus) + (0.5 if i < focus else 0)):
             shp = self.shape(i, False, small_w)
@@ -1107,6 +1108,15 @@ class App:
                     break
         self.lay_key, self.lay = key, lay
         return lay
+
+    def one_row(self, w, width):
+        """A background line on one row of small pixel letters, cut short with … if too wide."""
+        words = w.split()
+        for n in range(len(words), 0, -1):
+            s = mini_shape(' '.join(words[:n]) + ('' if n == len(words) else ' …'), 10 ** 4)
+            if s and max(len(r) for r in s) <= width:
+                return s
+        return small_shape(w, width)[:1]
 
     def bg_grid(self, W, H, t, BW, BH):
         tb, tp = self.target_pal()  # glide toward the new colours over a second or two
@@ -1216,7 +1226,7 @@ class App:
             elif i == focus:
                 base_a = 0.42
             else:  # the next line a little brighter, older lines dimmer
-                base_a = (0.5 if d == 1 else max(0.16, 0.4 - 0.07 * abs(d))) * (0.75 if d < 0 else 1)
+                base_a = (0.3 if d == 1 else max(0.09, 0.22 - 0.05 * abs(d))) * (0.7 if d < 0 else 1)
             pts = []
             for r, cells_row in enumerate(shp):
                 yy = Y + r
@@ -1236,10 +1246,19 @@ class App:
                     else:
                         a = base_a
                     pts.append((yy, X + x, ch, a * vis * fade))
-            if i == focus and pts and all(c in '▀▄█▌▐' or 0x1FB00 <= ord(c) <= 0x1FB3B for _, _, c, _ in pts):
-                for yy, xx, ch, a in pts:  # drop shadow (pixel letters only), one cell down and right
-                    if yy + 1 < bottom:
-                        put(yy + 1, xx + 1, ch, -0.6 * vis)
+            if i == focus and pts and all(c in '▀▄█' for _, _, c, _ in pts):
+                # soft shadow: the letters' pixels moved half a cell down and one column right,
+                # drawn faintly only in cells that hold no letter
+                lit = {(xx, 2 * yy + b) for yy, xx, ch, _ in pts for b in (0, 1) if ch in ('▀█', '▄█')[b]}
+                taken = {(xx, yy) for yy, xx, _, _ in pts}
+                sh = {}
+                for x_, py in lit:
+                    cell = (x_ + 1, (py + 1) // 2)
+                    if cell not in taken:
+                        sh[cell] = sh.get(cell, 0) | (1 if (py + 1) % 2 == 0 else 2)
+                for (x_, yy), b in sh.items():
+                    if yy < bottom:
+                        put(yy, x_, ' ▀▄█'[b], -0.35 * vis)
                 glow = (min(p[1] for p in pts), min(p[0] for p in pts),
                         max(p[1] for p in pts), max(p[0] for p in pts), vis)
             for yy, xx, ch, a in pts:

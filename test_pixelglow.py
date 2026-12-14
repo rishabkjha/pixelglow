@@ -209,6 +209,8 @@ class TermuxInstaller(unittest.TestCase):
                 script = f.read()
             self.assertIn(os.path.join(prefix, 'bin', 'pixelglow') + ' --follow', script)
             self.assertTrue(script.startswith('#!/data/data/com.termux/files/usr/bin/'))
+            with open(os.path.join(prefix, 'bin', 'pixelglow'), encoding='utf-8') as f:
+                self.assertEqual(f.readline(), f'#!{prefix}/bin/python3\n')  # no /usr/bin/env on Android
             with open(icon, 'rb') as f:
                 self.assertEqual(f.read(8), b'\x89PNG\r\n\x1a\n')
             for path, mode in ((sc, 0o700), (os.path.join(sc, 'icons'), 0o700), (os.path.join(sc, 'pixelglow'), 0o700)):

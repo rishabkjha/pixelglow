@@ -5,7 +5,8 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 pkg install -y python python-pillow termux-api
 echo "Optional: pkg install mpv ffmpeg   (playing local audio files, album colours)"
-cp "$here/pixelglow.py" "$PREFIX/bin/pixelglow"
+# Android has no /usr/bin/env, and shortcuts run without Termux's workaround: use the real path
+sed "1s|.*|#!$PREFIX/bin/python3|" "$here/pixelglow.py" > "$PREFIX/bin/pixelglow"
 chmod +x "$PREFIX/bin/pixelglow"
 # A home-screen shortcut through the Termux:Widget app (if you use it)
 mkdir -p "$HOME/.shortcuts"

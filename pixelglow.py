@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""lyricglow: synced lyrics in your terminal, drawn with text characters only.
+"""pixelglow: synced lyrics in your terminal, drawn with text characters only.
 
-  python3 lyricglow.py                      demo lyrics on a silent clock
-  python3 lyricglow.py song.mp3 song.lrc    play a song with its timed lyrics
-  python3 lyricglow.py song.mp3             looks for song.lrc beside it
-  python3 lyricglow.py song.mp3 words.txt   plain lyrics: press Enter as each
+  python3 pixelglow.py                      demo lyrics on a silent clock
+  python3 pixelglow.py song.mp3 song.lrc    play a song with its timed lyrics
+  python3 pixelglow.py song.mp3             looks for song.lrc beside it
+  python3 pixelglow.py song.mp3 words.txt   plain lyrics: press Enter as each
                                             line starts, saved as words.lrc
-  python3 lyricglow.py --follow             follow what is playing in your browser
+  python3 pixelglow.py --follow             follow what is playing in your browser
                                             or any media app (Apple Music web
                                             player, etc.) and fetch its lyrics
 
@@ -20,7 +20,7 @@ Keys: space pause   left/right seek 5s   up/down previous/next line
       n / p next / previous track (follow mode)
 
 Lyrics found online come from LRCLIB (lrclib.net) and are cached in
-~/.cache/lyricglow. Audio plays through mpv or ffplay; follow mode needs
+~/.cache/pixelglow. Audio plays through mpv or ffplay; follow mode needs
 playerctl (sudo apt install mpv playerctl). Needs only the Python standard
 library. Looks best in a truecolor terminal such as Ubuntu's own Terminal.
 """
@@ -210,8 +210,8 @@ def to_lrc(meta, lines):
 
 
 # ---------- finding lyrics ----------
-LRCLIB = os.environ.get('LYRICGLOW_API', 'https://lrclib.net/api')
-CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'lyricglow')
+LRCLIB = os.environ.get('PIXELGLOW_API', 'https://lrclib.net/api')
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'pixelglow')
 
 
 def safe_name(s):
@@ -242,7 +242,7 @@ def local_lyrics(dirs, title, artist):
 
 def lrclib(path, params):
     url = f'{LRCLIB}/{path}?' + urllib.parse.urlencode({k: v for k, v in params.items() if v})
-    req = urllib.request.Request(url, headers={'User-Agent': 'lyricglow/1.1 (terminal lyrics player)'})
+    req = urllib.request.Request(url, headers={'User-Agent': 'pixelglow/1.1 (terminal lyrics player)'})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.load(r)
@@ -399,7 +399,7 @@ def art_pixels(src):
         if src.startswith('file://'):
             path = urllib.parse.unquote(src[7:])
         elif src.startswith(('http://', 'https://')):
-            req = urllib.request.Request(src, headers={'User-Agent': 'lyricglow/1.2'})
+            req = urllib.request.Request(src, headers={'User-Agent': 'pixelglow/1.2'})
             with urllib.request.urlopen(req, timeout=10) as r:
                 data, path = r.read(), None
     except Exception:
@@ -1404,17 +1404,17 @@ def main():
     o = ap.parse_args()
     dirs = [o.lyrics_dir]
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        sys.exit('lyricglow: run this in a terminal.')
+        sys.exit('pixelglow: run this in a terminal.')
     if o.follow or o.player:
         if not shutil.which('playerctl'):
-            sys.exit('lyricglow: follow mode needs playerctl. Install it: sudo apt install playerctl')
+            sys.exit('pixelglow: follow mode needs playerctl. Install it: sudo apt install playerctl')
         app = App('', None, None, follow=Follow(o.player), dirs=dirs, web=not o.no_web)
         audio = None
     else:
         lyr, audio = pick_files(o.files)
         for p in (lyr, audio):
             if p and not os.path.exists(p):
-                sys.exit(f'lyricglow: cannot find {p}')
+                sys.exit(f'pixelglow: cannot find {p}')
         text = DEMO
         if lyr:
             with open(lyr, encoding='utf-8', errors='replace') as f:
@@ -1424,7 +1424,7 @@ def main():
             print(f'Looking up lyrics for {artist + " - " if artist else ""}{title}…', flush=True)
             text, src = find_lyrics(title, artist, album, probe(audio), dirs, not o.no_web)
             if text is None:
-                sys.exit(f'lyricglow: no lyrics ({src}). Put "{os.path.splitext(os.path.basename(audio))[0]}.lrc" '
+                sys.exit(f'pixelglow: no lyrics ({src}). Put "{os.path.splitext(os.path.basename(audio))[0]}.lrc" '
                          'beside the audio, or pass a .lrc or .txt file too.')
             text = f'[ti:{title}]\n[ar:{artist}]\n' + text
         app = App(text, lyr, audio, dirs=dirs)

@@ -1,4 +1,4 @@
-# lyricglow
+# pixelglow
 
 Synced lyrics in your terminal, drawn with text characters only: a big pixel-font
 current line in the centre with a glow and shadow, the lines around it scattered in a
@@ -23,12 +23,12 @@ sudo apt install playerctl mpv ffmpeg
 ## Usage
 
 ```bash
-python3 lyricglow.py --follow                 # follow what is playing and fetch its lyrics
-python3 lyricglow.py --follow --player brave  # follow only one player (see: playerctl -l)
-python3 lyricglow.py song.mp3                 # play a song, lyrics from song.lrc or online
-python3 lyricglow.py song.mp3 song.lrc        # play a song with its timed lyrics
-python3 lyricglow.py song.mp3 words.txt       # untimed lyrics: tap to time them
-python3 lyricglow.py                          # demo on a silent clock
+python3 pixelglow.py --follow                 # follow what is playing and fetch its lyrics
+python3 pixelglow.py --follow --player brave  # follow only one player (see: playerctl -l)
+python3 pixelglow.py song.mp3                 # play a song, lyrics from song.lrc or online
+python3 pixelglow.py song.mp3 song.lrc        # play a song with its timed lyrics
+python3 pixelglow.py song.mp3 words.txt       # untimed lyrics: tap to time them
+python3 pixelglow.py                          # demo on a silent clock
 ```
 
 Options: `--lyrics-dir DIR` (your own `Artist - Title.lrc` files, default `~/Music/lyrics`),
@@ -59,6 +59,6 @@ Hindi lines in Devanagari are shown in English letters (Hinglish), the way lyric
 usually typed, so they can use the pixel font. Other scripts are drawn with a system
 font (needs Pillow) and turned into the same block pixels.
 
-Lyrics found online are cached in `~/.cache/lyricglow`.
+Lyrics found online are cached in `~/.cache/pixelglow`.
 
 Looks best in a truecolor terminal such as GNOME Terminal.

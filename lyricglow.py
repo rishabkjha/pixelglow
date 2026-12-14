@@ -750,7 +750,7 @@ def raster_rows(text, width, size):
 
 def mini_shape(text, width):
     """Small pixel letters: two terminal rows per text row (other scripts: drawn smaller)."""
-    for font in (FONT_L, FONT):  # 1.2x larger letters when they fit, else the original size
+    for font in (FONT,):  # FONT_L (1.2x larger) is available but not used
         rows = pixel_rows(text, width * 2, font)
         if rows is not None and len(rows) <= 3:
             return [cells for px, owner in rows for cells in sextant_blocks(px[:6], owner)]
@@ -763,7 +763,7 @@ def mini_shape(text, width):
 def big_shape(text, width):
     """Large half-block letters, three terminal rows per text row; None if it can't fit."""
     rows = None
-    for font in (FONT_L, FONT):
+    for font in (FONT,):
         rows = pixel_rows(text, width, font)
         if rows is not None and len(rows) <= 3:
             break

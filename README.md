@@ -44,6 +44,13 @@ brew install media-control
 
 Use iTerm2, WezTerm, kitty or Ghostty for full colour; Terminal.app works with 256 colours.
 
+### The big lyric font
+
+The current line is drawn with a real bold font (Noto Sans Bold via `fc-match` on Linux; Segoe UI or Arial Bold on Windows and macOS),
+rendered by Pillow and turned into block pixels. Without Pillow (`pip install pillow`,
+or `sudo apt install python3-pil`) or a font, it falls back to the built-in 3x5 pixel font,
+which works everywhere.
+
 ### Optional, everywhere
 
 - `mpv` (or `ffplay`): playing local audio files

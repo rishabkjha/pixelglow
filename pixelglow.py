@@ -957,8 +957,14 @@ def script_font(ch, size):
         _fonts[key] = None
         try:
             from PIL import ImageFont, features
-            path = subprocess.run(['fc-match', '-f', '%{file}', f':charset={ord(ch):x}:weight=bold'],
-                                  capture_output=True, text=True, timeout=5).stdout.strip()
+            try:
+                path = subprocess.run(['fc-match', '-f', '%{file}', f':charset={ord(ch):x}:weight=bold'],
+                                      capture_output=True, text=True, timeout=5).stdout.strip()
+            except OSError:  # no fontconfig (Windows, macOS): try the usual bold fonts
+                path = next((f for f in (os.path.expandvars(r'%WINDIR%\Fonts\segoeuib.ttf'),
+                                         os.path.expandvars(r'%WINDIR%\Fonts\arialbd.ttf'),
+                                         '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
+                                         '/Library/Fonts/Arial Bold.ttf') if os.path.exists(f)), '')
             eng = ImageFont.Layout.RAQM if features.check('raqm') else ImageFont.Layout.BASIC
             _fonts[key] = ImageFont.truetype(path, size, layout_engine=eng)
         except Exception:
@@ -970,8 +976,8 @@ def raster_rows(text, width, size):
     """Like pixel_rows, for any script: (pixel rows, word index per column) per wrapped row."""
     text = hinglish(text)
     ws = text.split()
-    odd = next((c for c in text if ord(c) > 0x2FF and not unicodedata.combining(c)), None)
-    font = script_font(odd, size) if odd else None
+    odd = next((c for c in text if ord(c) > 0x2FF and not unicodedata.combining(c)), 'A')
+    font = script_font(odd, size)
     if not ws or not font:
         return None
     from PIL import Image, ImageDraw
@@ -987,9 +993,8 @@ def raster_rows(text, width, size):
         bb = im.getbbox()
         if not bb:
             return None
-        im = im.crop((bb[0], 0, bb[2], bb[3]))
-        top = min(bb[1], 2)  # keep the line's top consistent, trim only empty space
-        im = im.crop((0, top, im.width, im.height))
+        ref = font.getbbox('Hdkgjpqy' + odd)  # same top and bottom for every row: a shared baseline
+        im = im.crop((bb[0], min(bb[1], ref[1] + 2), bb[2], max(bb[3], ref[3] + 2)))
         w, h = im.size
         data = im.load()
         px = [[data[x, y] > 100 for x in range(w)] for y in range(h)]
@@ -1034,8 +1039,30 @@ def big_shape(text, width):
 
 
 def big_shape_pop(text, width, pop, half=0):
-    """The current line in big pixel letters, with word `pop` drawn one pixel taller (growing
-    upward from the same baseline) so it pops without moving any other word."""
+    """The current line: drawn with a real bold font turned into block pixels (the pixel font if
+    Pillow is missing). The word being sung, `pop`, lifts a pixel for a moment."""
+    rows = None
+    for size in (BIG_PX, 11, 9):  # as big as fits on two rows
+        rows = raster_rows(text, width, size)
+        if rows and len(rows) <= 2:
+            break
+        rows = None
+    if rows:
+        out = []
+        for n, (px, owner) in enumerate(rows):
+            px = [[False] * len(owner)] + [r[:] for r in px] + [[False] * len(owner)] * half
+            if pop >= 0:
+                for x, o in enumerate(owner):
+                    if o == pop:
+                        for y in range(len(px) - 1):
+                            px[y][x] = px[y + 1][x]
+                        px[-1][x] = False
+            if half:
+                px = [[False] * len(owner)] + px[:-1]
+            if n:
+                out.append([])
+            out += half_blocks(px, owner)
+        return out
     a = pixel_rows(text, width, FONT)
     if a is None or len(a) > 3:
         return None

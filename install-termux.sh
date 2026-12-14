@@ -11,6 +11,11 @@ chmod +x "$PREFIX/bin/pixelglow"
 mkdir -p "$HOME/.shortcuts"
 printf '#!/data/data/com.termux/files/usr/bin/sh\nexec pixelglow --follow\n' > "$HOME/.shortcuts/pixelglow"
 chmod +x "$HOME/.shortcuts/pixelglow"
+# its logo: Termux:Widget shows ~/.shortcuts/icons/<name>.png on the home-screen shortcut
+mkdir -p "$HOME/.shortcuts/icons"
+cp "$here/assets/pixelglow.png" "$HOME/.shortcuts/icons/pixelglow.png"
+chmod 700 "$HOME/.shortcuts" "$HOME/.shortcuts/icons"
+chmod 600 "$HOME/.shortcuts/icons/pixelglow.png"
 # Extra keys for the controls, unless you already set your own
 props="$HOME/.termux/termux.properties"
 if [ ! -f "$props" ] || ! grep -q '^extra-keys' "$props"; then
@@ -19,3 +24,4 @@ if [ ! -f "$props" ] || ! grep -q '^extra-keys' "$props"; then
   termux-reload-settings 2>/dev/null || true
 fi
 echo "Done. Run: pixelglow --follow   (turn the phone sideways for bigger lyrics)"
+echo "Home-screen icon: long-press the home screen > Widgets > Termux:Widget > 'Termux shortcut' > pixelglow"

@@ -383,7 +383,7 @@ def find_lyrics(title, artist, album, length, dirs, web=True):
         try:
             os.makedirs(CACHE, exist_ok=True)
             with open(os.path.join(CACHE, safe_name(f'{artist} - {title}') + '.lrc'), 'w', encoding='utf-8') as f:
-                f.write(f'[ti:{title}]\n[ar:{artist}]\n' + (f'[length:{length or d}]\n' if (length or d) else '') + text)
+                f.write(f'[ti:{title}]\n[ar:{artist}]\n' + (f'[length:{d or length}]\n' if (d or length) else '') + text)
         except OSError:
             pass
     return text, src
@@ -908,8 +908,11 @@ class App:
     def length(self):
         if isinstance(self.clock, Follow):
             n = self.clock.length
-            if not n or n > 1200:  # browsers sometimes report nothing, or nonsense
-                return self.lyrics_length() or n or 3600.0
+            ll = self.lyrics_length()
+            # browsers sometimes report nothing, nonsense, or the previous song's length:
+            # trust the length the lyrics were matched to when the two disagree
+            if not n or n > 1200 or (ll and abs(n - ll) > 20):
+                return ll or n or 3600.0
             return n
         if self.clock.length:
             return self.clock.length

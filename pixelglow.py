@@ -1171,7 +1171,7 @@ class App:
 
         margin = max(2, min(10, W // 12))
         width = max(10, W - 2 * margin)
-        top, bottom = 2, H - 4
+        top, bottom = 4, H - 2  # rows 0-2: pixel title; last row: keys and progress bar
         area = bottom - top
 
         # which line is current
@@ -1270,37 +1270,43 @@ class App:
         if not self.lines and self.empty:
             put(top + area // 2, max(margin, (W - len(self.empty)) // 2), self.empty[:width], 0.8)
 
-        for yy in (0, H - 3, H - 1):  # no specks on the header, bar or key line
+        for yy in (0, 1, 2, H - 1):  # no specks on the title or the key line
             cells[yy] = [None] * W
 
-        # header
+        # header: song title in small pixel letters, artist beside it, status on the right
         title = self.meta.get('ti') or 'Untitled'
         artist = self.meta.get('ar') or ''
-        put(0, margin, title[:W - 2 * margin], 0.95)
-        if artist:
-            put(0, margin + len(title) + 2, ('·  ' + artist)[:max(0, W - 2 * margin - len(title) - 2)], 0.55)
         right = self.theme_name()
         if self.off:
             right = f'offset {self.off:+.1f}s   ' + right
         if isinstance(self.clock, Follow) and self.clock.name:
             right = f'following {self.clock.name}   ' + right
-        if W - margin - len(right) > margin + len(title) + len(artist) + 6:
-            put(0, W - margin - len(right), right, 0.4)
+        room = max(10, W - 2 * margin - len(right) - 4)
+        key = (title, room)
+        if getattr(self, 'title_key', None) != key:
+            big = big_shape(title, room)  # the lyric's own pixel letters, else the smaller ones
+            self.title_key, self.title_shape = key, big if big and len(big) == 3 else self.one_row(title, room)
+        tw = max((len(r) for r in self.title_shape), default=0)
+        for r, row in enumerate(self.title_shape[:3]):
+            for x, (ch, _) in enumerate(row):
+                if ch != ' ':
+                    put(r, margin + x, ch, 0.95)
+        if artist and margin + tw + 3 + len(artist) < W - margin - len(right) - 3:
+            put(min(2, len(self.title_shape) - 1), margin + tw + 3, artist, 0.55)
+        put(0, W - margin - len(right), right, 0.4)
 
-        # progress bar: short and centred
+        # bottom line: key help (or a message) on the left, progress bar on the right
         tl, tr = fmt(t), '-' + fmt(end - t)
-        bw = max(8, min(32, W - 2 * margin - len(tl) - len(tr) - 4))
+        bw = max(6, min(28, W // 6))
         k = 0 if not end else min(1.0, max(0.0, t / end))
         filled = int(k * bw)
-        y = H - 3
-        x0 = (W - (len(tl) + bw + len(tr) + 4)) // 2
+        y = H - 1
+        x0 = W - margin - (len(tl) + bw + len(tr) + 4)
         put(y, x0, tl, 0.5)
         put(y, x0 + len(tl) + 2, '─' * filled, 0.75)
         put(y, x0 + len(tl) + 2 + filled, '•' if self.clock.playing else '‖', 0.95)
         put(y, x0 + len(tl) + 3 + filled, '─' * max(0, bw - filled - 1), 0.22)
         put(y, x0 + len(tl) + bw + 4, tr, 0.5)
-
-        # bottom line: message, sync prompt or key help
         if self.sync >= 0:
             line = f'Press Enter or space as line {self.sync + 1} of {len(self.lines)} starts   d done   q quit'
             a = 0.95
@@ -1309,7 +1315,7 @@ class App:
         else:
             line = 'space pause   ←/→ seek   ↑/↓ lines   +/- offset   s re-time   c colours   q quit'
             a = 0.42
-        put(H - 1, margin, line[:W - 2 * margin], a)
+        put(H - 1, margin, line[:max(0, x0 - margin - 3)], a)
 
         # build the escape-coded frame
         out = ['\x1b[?2026h\x1b[H']

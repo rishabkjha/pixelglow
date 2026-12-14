@@ -9,8 +9,8 @@ cp "$here/pixelglow.py" "$PREFIX/bin/pixelglow"
 chmod +x "$PREFIX/bin/pixelglow"
 # A home-screen shortcut through the Termux:Widget app (if you use it)
 mkdir -p "$HOME/.shortcuts"
-printf '#!/data/data/com.termux/files/usr/bin/sh\nexec pixelglow --follow\n' > "$HOME/.shortcuts/pixelglow"
-chmod +x "$HOME/.shortcuts/pixelglow"
+printf '#!/data/data/com.termux/files/usr/bin/sh\nexec %s --follow\n' "$PREFIX/bin/pixelglow" > "$HOME/.shortcuts/pixelglow"
+chmod 700 "$HOME/.shortcuts/pixelglow"
 # its logo: Termux:Widget shows ~/.shortcuts/icons/<name>.png on the home-screen shortcut
 mkdir -p "$HOME/.shortcuts/icons"
 cp "$here/assets/pixelglow.png" "$HOME/.shortcuts/icons/pixelglow.png"

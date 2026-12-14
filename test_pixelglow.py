@@ -187,6 +187,35 @@ class Android(unittest.TestCase):
         self.assertLessEqual(len([i for i in app.lay if i != app.act]), 3)
 
 
+class TermuxInstaller(unittest.TestCase):
+    def test_shortcut_with_logo(self):
+        """Runs install-termux.sh with a fake HOME and PREFIX (pkg stubbed out)."""
+        import stat, subprocess, tempfile
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            home, prefix, stubs = (os.path.join(tmp, d) for d in ('home', 'usr', 'stubs'))
+            for d in (home, os.path.join(prefix, 'bin'), stubs):
+                os.makedirs(d)
+            with open(os.path.join(stubs, 'pkg'), 'w') as f:
+                f.write('#!/bin/sh\nexit 0\n')
+            os.chmod(os.path.join(stubs, 'pkg'), 0o755)
+            env = dict(os.environ, HOME=home, PREFIX=prefix, PATH=stubs + os.pathsep + os.environ['PATH'])
+            r = subprocess.run(['sh', os.path.join(here, 'install-termux.sh')], env=env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sc = os.path.join(home, '.shortcuts')
+            icon = os.path.join(sc, 'icons', 'pixelglow.png')
+            with open(os.path.join(sc, 'pixelglow')) as f:
+                script = f.read()
+            self.assertIn(os.path.join(prefix, 'bin', 'pixelglow') + ' --follow', script)
+            self.assertTrue(script.startswith('#!/data/data/com.termux/files/usr/bin/'))
+            with open(icon, 'rb') as f:
+                self.assertEqual(f.read(8), b'\x89PNG\r\n\x1a\n')
+            for path, mode in ((sc, 0o700), (os.path.join(sc, 'icons'), 0o700), (os.path.join(sc, 'pixelglow'), 0o700)):
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode, path)
+            self.assertFalse(os.path.isdir(os.path.join(sc, 'tasks')))  # a foreground shortcut
+
+
 class Hinglish(unittest.TestCase):
     def test_samples(self):
         for dv, want in [('हम भी बैठे खेले-खिलाए', 'ham bhi baithe khele-khilaaye'),

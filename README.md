@@ -92,8 +92,9 @@ How it knows what's playing:
 
 **Home-screen icon with the pixelglow logo:** with Termux:Widget installed, long-press the
 home screen › Widgets › Termux:Widget › **Termux shortcut** (the 1×1 one), and pick
-`pixelglow`. The installer puts the logo in `~/.shortcuts/icons/`, so the shortcut shows it.
-If tapping it does nothing, allow Termux "Display over other apps" in Android's settings.
+`pixelglow`. The installer puts the logo in `~/.shortcuts/icons/`, so that shortcut shows it
+(the bigger list widget shows names only). On Android 12 and later, if tapping it does
+nothing, allow Termux "Display over other apps" in Android's settings.
 After updating (`git pull`), run `sh install-termux.sh` again.
 
 Turn the phone sideways for bigger lyrics; in portrait the current line wraps to more rows

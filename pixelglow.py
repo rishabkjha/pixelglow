@@ -275,6 +275,8 @@ def web_lyrics(title, artist, album, length):
         if found:
             break
     cands = [h for h in cands if h.get('syncedLyrics') or h.get('plainLyrics') or h.get('instrumental')]
+    if any(h.get('syncedLyrics') or h.get('plainLyrics') for h in cands):  # some version has words:
+        cands = [h for h in cands if h.get('syncedLyrics') or h.get('plainLyrics')]  # ignore 'instrumental'
     if not cands:
         return None
     lens = [round(h['duration']) for h in cands if h.get('duration') and h.get('syncedLyrics')]
@@ -371,7 +373,8 @@ def find_lyrics(title, artist, album, length, dirs, web=True):
         got = None
         errors.append(f'lrclib.net unreachable ({type(e).__name__})')
     # ask the second source when LRCLIB has nothing, only untimed words, or no version of this length
-    if not got or (got[0] and not re.search(r'^\[\d+:\d+', got[0], re.M)) or 'same length' in got[1]:
+    if (not got or not got[0] or not re.search(r'^\[\d+:\d+', got[0], re.M)
+            or 'same length' in got[1]):  # nothing, instrumental, untimed, or no version of this length
         try:
             alt = netease_lyrics(title, artist, length)
         except Exception as e:
@@ -1030,7 +1033,7 @@ def big_shape(text, width):
     return out
 
 
-def big_shape_pop(text, width, pop):
+def big_shape_pop(text, width, pop, half=0):
     """The current line in big pixel letters, with word `pop` drawn one pixel taller (growing
     upward from the same baseline) so it pops without moving any other word."""
     a = pixel_rows(text, width, FONT)
@@ -1045,6 +1048,8 @@ def big_shape_pop(text, width, pop):
                 if o == pop:
                     for y in range(6):
                         rows[y][x] = pb[y][x]
+        if half:  # one pixel lower: half a cell
+            rows = [[False] * len(owner)] + rows
         if n:
             out.append([])
         out += half_blocks(rows, owner)
@@ -1335,14 +1340,14 @@ class App:
             c._run('next' if k in b'nN' else 'previous')
 
     # ----- drawing -----
-    def shape(self, i, active, width, pop=-1):
-        key = (i, active, width, pop if active else -1)
+    def shape(self, i, active, width, pop=-1, half=0):
+        key = (i, active, width, pop if active else -1, half if active else 0)
         if key not in self.cache:
             t, w = self.lines[i]
             if not w:
                 s = [[('●', 0), (' ', -1), (' ', -1), ('●', 1), (' ', -1), (' ', -1), ('●', 2)]]
             elif active:
-                s = big_shape_pop(w, width, pop) or big_shape(w, width)
+                s = big_shape_pop(w, width, pop, half) or big_shape(w, width)
             else:
                 s = self.one_row(w, width)
             if w:
@@ -1455,7 +1460,7 @@ class App:
 
         margin = max(2, min(10, W // 12))
         width = max(10, W - 2 * margin)
-        top, bottom = 4, H - 2  # rows 0-2: pixel title; last row: keys and progress bar
+        top, bottom = 5, H - 2  # rows 1-3: pixel title; last row: keys and progress bar
         area = bottom - top
 
         # which line is current
@@ -1478,25 +1483,33 @@ class App:
         small_w = max(16, min(width, int(W * 0.42)))
         lay = self.layout(focus, W, width, small_w, top, bottom)
         if self.anim_for is not self.lines:
-            self.anim, self.anim_for = {}, self.lines
+            self.anim, self.anim_for, self.moves = {}, self.lines, {}
         if changed and 0 <= focus < len(self.lines) and focus in lay:
             # a fast line, or one arriving mid-move: swap it in at the centre instead of flying it in
             nxt = self.lines[focus + 1][0] if focus + 1 < len(self.lines) else math.inf
             if nxt - self.lines[focus][0] < 0.8 or wall - getattr(self, 'swap_at', -9) < 0.45:
                 tx, ty = lay[focus]
                 self.anim[focus] = [float(tx), float(ty), max(0.5, self.anim.get(focus, [0, 0, 0])[2])]
+                self.moves[focus] = (float(tx), float(ty), tx, ty, wall)
             self.swap_at = wall
-        move, fade_in, fade_out = 1 - math.exp(-dt * 4.5), 1 - math.exp(-dt * 4), math.exp(-dt * 4)
-        for i, (tx, ty) in lay.items():  # glide toward the new spots, fade in
+        fade_in, fade_out = 1 - math.exp(-dt * 4), math.exp(-dt * 4)
+        for i, (tx, ty) in lay.items():
+            # each move takes a fixed 0.4 s with an ease-out curve, so lines arrive on time
+            # instead of creeping the last few cells; a new target starts from where the line is
             p = self.anim.setdefault(i, [float(tx), float(ty), 0.0])
-            p[0] += (tx - p[0]) * move
-            p[1] += (ty - p[1]) * move
+            m = self.moves.get(i)
+            if m is None or m[2:4] != (tx, ty):
+                m = self.moves[i] = (p[0], p[1], tx, ty, wall)
+            k = min(1.0, (wall - m[4]) / 0.4)
+            e = 1 - (1 - k) ** 3
+            p[0], p[1] = m[0] + (m[2] - m[0]) * e, m[1] + (m[3] - m[1]) * e
             p[2] += (1 - p[2]) * fade_in
         for i in list(self.anim):  # lines no longer near the current one fade out
             if i not in lay:
                 self.anim[i][2] *= fade_out * (0.6 if i == focus - 1 else 1)
                 if self.anim[i][2] < 0.03:
                     del self.anim[i]
+                    self.moves.pop(i, None)
 
         # word progress on the current line
         lit_at = None
@@ -1528,8 +1541,14 @@ class App:
             pop = -1
             if i == act and self.sync < 0 and w and lit_at and any(lit_at) and wall - getattr(self, 'pop_t', -9) < 0.28:
                 pop = sum(lit_at) - 1  # the word that just lit stands a pixel taller for a moment
-            shp = self.shape(i, i == focus, width if i == focus else small_w, pop)
-            X, Y = int(round(px)), int(round(py))
+            half = 0
+            if i == focus:  # the big line moves in half-cell (one pixel) steps
+                y2 = int(round(py * 2))
+                Y, half = y2 // 2, y2 % 2
+            else:
+                Y = int(round(py))
+            shp = self.shape(i, i == focus, width if i == focus else small_w, pop, half)
+            X = int(round(px))
             d = i - focus
             if self.sync >= 0:
                 base_a = 0.9 if i == self.sync else (0.3 if math.isfinite(t0) else 0.18)
@@ -1577,7 +1596,7 @@ class App:
         if not self.lines and self.empty:
             put(top + area // 2, max(margin, (W - len(self.empty)) // 2), self.empty[:width], 0.8)
 
-        for yy in (0, 1, 2, H - 1):  # no specks on the title or the key line
+        for yy in (0, 1, 2, 3, H - 1):  # no specks on the title or the key line
             cells[yy] = [None] * W
 
         # header: song title in small pixel letters, artist beside it, status on the right
@@ -1597,10 +1616,10 @@ class App:
         for r, row in enumerate(self.title_shape[:3]):
             for x, (ch, _) in enumerate(row):
                 if ch != ' ':
-                    put(r, margin + x, ch, 0.95)
+                    put(r + 1, margin + x, ch, 0.95)
         if artist and margin + tw + 3 + len(artist) < W - margin - len(right) - 3:
-            put(min(2, len(self.title_shape) - 1), margin + tw + 3, artist, 0.55)
-        put(0, W - margin - len(right), right, 0.4)
+            put(min(2, len(self.title_shape) - 1) + 1, margin + tw + 3, artist, 0.55)
+        put(1, W - margin - len(right), right, 0.4)
 
         # bottom line: key help (or a message) on the left, progress bar on the right
         tl, tr = fmt(t), '-' + fmt(end - t)
@@ -1682,6 +1701,10 @@ class App:
         if getattr(self, 'prev_rows', None) is None or len(self.prev_rows) != len(rows) or self.prev_w != W:
             self.prev_rows, self.prev_w = [None] * len(rows), W
         diff = ['\x1b[?2026h']
+        name = self.meta.get('ti') or ''
+        if getattr(self, 'osc_title', None) != name:  # window title: pixelglow — song
+            self.osc_title = name
+            diff.append('\x1b]0;pixelglow' + (' — ' + re.sub(r'[\x00-\x1f\x7f]', '', name) if name else '') + '\x07')
         for y, row in enumerate(rows):
             if row != self.prev_rows[y]:
                 diff.append(f'\x1b[{y + 1};1H' + row)
@@ -1822,7 +1845,7 @@ def main():
 
     term = Terminal()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    term.write(b'\x1b[?1049h\x1b[?25l\x1b[2J')
+    term.write(b'\x1b[22;0t\x1b]0;pixelglow\x07\x1b[?1049h\x1b[?25l\x1b[2J')  # save title, set ours
     try:
         if app.sync < 0 and not isinstance(app.clock, Follow):
             if not audio:
@@ -1849,7 +1872,7 @@ def main():
         else:
             app.clock.pause()
         term.close()
-        term.write(b'\x1b[0m\x1b[?25h\x1b[?1049l')
+        term.write(b'\x1b[0m\x1b[?25h\x1b[?1049l\x1b[23;0t')  # restore the old title
 
 
 if __name__ == '__main__':
